@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`psf/requests`](https://github.com/psf/requests/tree/3c7baaa05ab4aa49cc819ce3a819d260de19c157)** (`3c7baaa0`).
+> **−40.1% rewritten tokens** (`60,670 → 36,334`, excl. `ext/requests-logo.svg`) · **26 / 26 capabilities kept** (`scope=all`) · **101 / 101 frozen behavior checks pass** · **4 / 4 installation checks pass**
+>
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, differences from upstream, and known gaps.
+> The original upstream README is preserved below.
+
+---
+
 # Requests
 
 [![Version](https://img.shields.io/pypi/v/requests.svg?maxAge=86400)](https://pypi.org/project/requests/)

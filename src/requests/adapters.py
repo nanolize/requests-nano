@@ -1,11 +1,3 @@
-"""
-requests.adapters
-~~~~~~~~~~~~~~~~~
-
-This module contains the transport adapters that Requests uses to define
-and maintain connections.
-"""
-
 from __future__ import annotations
 
 import os.path
@@ -60,7 +52,7 @@ from .utils import (
 )
 
 try:
-    from urllib3.contrib.socks import SOCKSProxyManager  # type: ignore[assignment]
+    from urllib3.contrib.socks import SOCKSProxyManager
 except ImportError:
 
     def SOCKSProxyManager(*args: Any, **kwargs: Any) -> None:
@@ -74,8 +66,6 @@ if typing.TYPE_CHECKING:
     from . import _types as _t
     from .models import PreparedRequest
 
-from ._types import is_prepared as _is_prepared
-
 DEFAULT_POOLBLOCK = False
 DEFAULT_POOLSIZE = 10
 DEFAULT_RETRIES = 0
@@ -88,43 +78,38 @@ def _urllib3_request_context(
     client_cert: tuple[str, str] | str | None,
     poolmanager: PoolManager,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    host_params: dict[str, Any] = {}
-    pool_kwargs: dict[str, Any] = {}
-    parsed_request_url = urlparse(request.url)
-    scheme = parsed_request_url.scheme.lower()
-    port = parsed_request_url.port
+    """(host parameters, TLS pool keyword arguments) of the pool key."""
+    parsed = urlparse(request.url)
+    host_params = {
+        "scheme": parsed.scheme.lower(),
+        "host": parsed.hostname,
+        "port": parsed.port,
+    }
 
-    cert_reqs = "CERT_REQUIRED"
-    if verify is False:
-        cert_reqs = "CERT_NONE"
-    elif isinstance(verify, str):
-        if not os.path.isdir(verify):
-            pool_kwargs["ca_certs"] = verify
-        else:
-            pool_kwargs["ca_cert_dir"] = verify
-    pool_kwargs["cert_reqs"] = cert_reqs
+    pool_kwargs: dict[str, Any] = {}
+    if isinstance(verify, str):
+        key = "ca_cert_dir" if os.path.isdir(verify) else "ca_certs"
+        pool_kwargs[key] = verify
+    pool_kwargs["cert_reqs"] = "CERT_NONE" if verify is False else "CERT_REQUIRED"
     if client_cert is not None:
         if isinstance(client_cert, tuple) and len(client_cert) == 2:
-            pool_kwargs["cert_file"] = client_cert[0]
-            pool_kwargs["key_file"] = client_cert[1]
+            pool_kwargs["cert_file"], pool_kwargs["key_file"] = client_cert
         else:
-            # According to our docs, we allow users to specify just the client
-            # cert path
+            # a single path that holds certificate and key
             pool_kwargs["cert_file"] = client_cert
-    host_params = {
-        "scheme": scheme,
-        "host": parsed_request_url.hostname,
-        "port": port,
-    }
     return host_params, pool_kwargs
 
 
+def _checked_proxy(proxy: str) -> str:
+    proxy = prepend_scheme_if_needed(proxy, "http")
+    if not parse_url(proxy).host:
+        raise InvalidProxyURL(
+            "Please check proxy URL. It is malformed and could be missing the host."
+        )
+    return proxy
+
+
 class BaseAdapter:
-    """The Base Transport Adapter"""
-
-    def __init__(self) -> None:
-        super().__init__()
-
     def send(
         self,
         request: PreparedRequest,
@@ -134,52 +119,23 @@ class BaseAdapter:
         cert: _t.CertType = None,
         proxies: dict[str, str] | None = None,
     ) -> Response:
-        """Sends PreparedRequest object. Returns Response object.
-
-        :param request: The :class:`PreparedRequest <PreparedRequest>` being sent.
-        :param stream: (optional) Whether to stream the request content.
-        :param timeout: (optional) How long to wait for the server to send
-            data before giving up, as a float, or a :ref:`(connect timeout,
-            read timeout) <timeouts>` tuple.
-        :type timeout: float or tuple
-        :param verify: (optional) Either a boolean, in which case it controls whether we verify
-            the server's TLS certificate, or a string, in which case it must be a path
-            to a CA bundle to use
-        :param cert: (optional) Any user-provided SSL certificate to be trusted.
-        :param proxies: (optional) The proxies dictionary to apply to the request.
-        """
         raise NotImplementedError
 
     def close(self) -> None:
-        """Cleans up adapter specific items."""
         raise NotImplementedError
 
 
 class HTTPAdapter(BaseAdapter):
-    """The built-in HTTP Adapter for urllib3.
+    """The adapter for HTTP and HTTPS, over urllib3. Its methods other than
+    ``send`` and ``close`` are there for subclasses, not for user code.
 
-    Provides a general-case interface for Requests sessions to contact HTTP and
-    HTTPS urls by implementing the Transport Adapter interface. This class will
-    usually be created by the :class:`Session <Session>` class under the
-    covers.
-
-    :param pool_connections: The number of urllib3 connection pools to cache.
-    :param pool_maxsize: The maximum number of connections to save in the pool.
-    :param max_retries: The maximum number of retries each connection
-        should attempt. Note, this applies only to failed DNS lookups, socket
-        connections and connection timeouts, never to requests where data has
-        made it to the server. By default, Requests does not retry failed
-        connections. If you need granular control over the conditions under
-        which we retry a request, import urllib3's ``Retry`` class and pass
-        that instead.
-    :param pool_block: Whether the connection pool should block for connections.
-
-    Usage::
-
-      >>> import requests
-      >>> s = requests.Session()
-      >>> a = requests.adapters.HTTPAdapter(max_retries=3)
-      >>> s.mount('http://', a)
+    :param pool_connections: number of urllib3 connection pools to cache.
+    :param pool_maxsize: number of connections a pool keeps.
+    :param max_retries: retries of a connection; only failed DNS lookups,
+        socket connections and connection timeouts are retried, never a
+        request whose data reached the server. A urllib3 ``Retry`` gives
+        finer control.
+    :param pool_block: whether a pool blocks when it has no free connection.
     """
 
     __attrs__: list[str] = [
@@ -192,6 +148,7 @@ class HTTPAdapter(BaseAdapter):
 
     max_retries: Retry
     config: dict[str, Any]
+    # proxy URL -> its urllib3 ProxyManager
     proxy_manager: dict[str, Any]
     _pool_connections: int
     _pool_maxsize: int
@@ -205,10 +162,12 @@ class HTTPAdapter(BaseAdapter):
         max_retries: int | Retry = DEFAULT_RETRIES,
         pool_block: bool = DEFAULT_POOLBLOCK,
     ) -> None:
-        if max_retries == DEFAULT_RETRIES:
-            self.max_retries = Retry(0, read=False)
-        else:
-            self.max_retries = Retry.from_int(max_retries)
+        # By default nothing is retried, reads least of all.
+        self.max_retries = (
+            Retry(0, read=False)
+            if max_retries == DEFAULT_RETRIES
+            else Retry.from_int(max_retries)
+        )
         self.config = {}
         self.proxy_manager = {}
 
@@ -224,8 +183,7 @@ class HTTPAdapter(BaseAdapter):
         return {attr: getattr(self, attr, None) for attr in self.__attrs__}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        # Can't handle by adding 'proxy_manager' to self.__attrs__ because
-        # self.poolmanager uses a lambda function, which isn't pickleable.
+        # The pool managers hold lambdas and are not pickled: start afresh.
         self.proxy_manager = {}
         self.config = {}
 
@@ -243,18 +201,7 @@ class HTTPAdapter(BaseAdapter):
         block: bool = DEFAULT_POOLBLOCK,
         **pool_kwargs: Any,
     ) -> None:
-        """Initializes a urllib3 PoolManager.
-
-        This method should not be called from user code, and is only
-        exposed for use when subclassing the
-        :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        :param connections: The number of urllib3 connection pools to cache.
-        :param maxsize: The maximum number of connections to save in the pool.
-        :param block: Block when no free connections are available.
-        :param pool_kwargs: Extra keyword arguments used to initialize the Pool Manager.
-        """
-        # save these values for pickling
+        # kept for pickling
         self._pool_connections = connections
         self._pool_maxsize = maxsize
         self._pool_block = block
@@ -267,64 +214,42 @@ class HTTPAdapter(BaseAdapter):
         )
 
     def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
-        """Return urllib3 ProxyManager for the given proxy.
-
-        This method should not be called from user code, and is only
-        exposed for use when subclassing the
-        :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        :param proxy: The proxy to return a urllib3 ProxyManager for.
-        :param proxy_kwargs: Extra keyword arguments used to configure the Proxy Manager.
-        :returns: ProxyManager
-        :rtype: urllib3.ProxyManager
-        """
+        """The urllib3 ProxyManager of a proxy URL, made on first use."""
         if proxy in self.proxy_manager:
-            manager = self.proxy_manager[proxy]
-        elif proxy.lower().startswith("socks"):
+            return self.proxy_manager[proxy]
+
+        pool_settings = {
+            "num_pools": self._pool_connections,
+            "maxsize": self._pool_maxsize,
+            "block": self._pool_block,
+        }
+        if proxy.lower().startswith("socks"):
             username, password = get_auth_from_url(proxy)
-            manager = self.proxy_manager[proxy] = SOCKSProxyManager(
+            manager = SOCKSProxyManager(
                 proxy,
                 username=username,
                 password=password,
-                num_pools=self._pool_connections,
-                maxsize=self._pool_maxsize,
-                block=self._pool_block,
+                **pool_settings,
                 **proxy_kwargs,
             )
         else:
-            proxy_headers = self.proxy_headers(proxy)
-            manager = self.proxy_manager[proxy] = proxy_from_url(
+            manager = proxy_from_url(
                 proxy,
-                proxy_headers=proxy_headers,
-                num_pools=self._pool_connections,
-                maxsize=self._pool_maxsize,
-                block=self._pool_block,
+                proxy_headers=self.proxy_headers(proxy),
+                **pool_settings,
                 **proxy_kwargs,
             )
-
+        self.proxy_manager[proxy] = manager
         return manager
 
     def cert_verify(
         self, conn: Any, url: str, verify: _t.VerifyType, cert: _t.CertType
     ) -> None:
-        """Verify a SSL certificate. This method should not be called from user
-        code, and is only exposed for use when subclassing the
-        :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        :param conn: The urllib3 connection object associated with the cert.
-        :param url: The requested URL.
-        :param verify: Either a boolean, in which case it controls whether we verify
-            the server's TLS certificate, or a string, in which case it must be a path
-            to a CA bundle to use
-        :param cert: The SSL certificate to verify.
+        """Set the verification and client certificate settings on a urllib3
+        connection; ``verify`` and ``cert`` as for ``send``.
         """
         if url.lower().startswith("https") and verify:
-            cert_loc = None
-
-            # Allow self-specified cert location.
-            if verify is not True:
-                cert_loc = verify
-
+            cert_loc = verify if verify is not True else None
             if not cert_loc:
                 cert_loc = DEFAULT_CA_BUNDLE_PATH
 
@@ -335,23 +260,22 @@ class HTTPAdapter(BaseAdapter):
                 )
 
             conn.cert_reqs = "CERT_REQUIRED"
-
-            if not os.path.isdir(cert_loc):
-                conn.ca_certs = cert_loc
-            else:
+            if os.path.isdir(cert_loc):
                 conn.ca_cert_dir = cert_loc
+            else:
+                conn.ca_certs = cert_loc
         else:
             conn.cert_reqs = "CERT_NONE"
             conn.ca_certs = None
             conn.ca_cert_dir = None
 
         if cert:
-            if not isinstance(cert, basestring):
-                conn.cert_file = cert[0]
-                conn.key_file = cert[1]
-            else:
+            if isinstance(cert, basestring):
                 conn.cert_file = cert
                 conn.key_file = None
+            else:
+                conn.cert_file = cert[0]
+                conn.key_file = cert[1]
             if conn.cert_file and not os.path.exists(conn.cert_file):
                 raise OSError(
                     f"Could not find the TLS certificate file, "
@@ -363,25 +287,10 @@ class HTTPAdapter(BaseAdapter):
                 )
 
     def build_response(self, req: PreparedRequest, resp: Any) -> Response:
-        """Builds a :class:`Response <requests.Response>` object from a urllib3
-        response. This should not be called from user code, and is only exposed
-        for use when subclassing the
-        :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`
-
-        :param req: The :class:`PreparedRequest <PreparedRequest>` used to generate the response.
-        :param resp: The urllib3 response object.
-        :rtype: requests.Response
-        """
-        assert _is_prepared(req)
         response = Response()
 
-        # Fallback to None if there's no status_code, for whatever reason.
-        response.status_code = getattr(resp, "status", None)  # type: ignore[assignment]
-
-        # Make headers case-insensitive.
+        response.status_code = getattr(resp, "status", None)
         response.headers = CaseInsensitiveDict(getattr(resp, "headers", {}))
-
-        # Set encoding.
         response.encoding = get_encoding_from_headers(response.headers)
         response.raw = resp
         response.reason = response.raw.reason
@@ -391,10 +300,8 @@ class HTTPAdapter(BaseAdapter):
         else:
             response.url = req.url
 
-        # Add new cookies from the server.
         extract_cookies_to_jar(response.cookies, req, resp)
 
-        # Give the Response some context.
         response.request = req
         response.connection = self
 
@@ -403,52 +310,15 @@ class HTTPAdapter(BaseAdapter):
     def build_connection_pool_key_attributes(
         self, request: PreparedRequest, verify: _t.VerifyType, cert: _t.CertType = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Build the PoolKey attributes used by urllib3 to return a connection.
+        """The parts of the urllib3 pool key that select a connection: a
+        dictionary of host parameters (scheme, host, port) and one of TLS
+        settings. A subclass may override this to change them, a custom
+        ``ssl_context`` among them.
 
-        This looks at the PreparedRequest, the user-specified verify value,
-        and the value of the cert parameter to determine what PoolKey values
-        to use to select a connection from a given urllib3 Connection Pool.
-
-        The SSL related pool key arguments are not consistently set. As of
-        this writing, use the following to determine what keys may be in that
-        dictionary:
-
-        * If ``verify`` is ``True``, ``"ssl_context"`` will be set and will be the
-          default Requests SSL Context
-        * If ``verify`` is ``False``, ``"ssl_context"`` will not be set but
-          ``"cert_reqs"`` will be set
-        * If ``verify`` is a string, (i.e., it is a user-specified trust bundle)
-          ``"ca_certs"`` will be set if the string is not a directory recognized
-          by :py:func:`os.path.isdir`, otherwise ``"ca_cert_dir"`` will be
-          set.
-        * If ``"cert"`` is specified, ``"cert_file"`` will always be set. If
-          ``"cert"`` is a tuple with a second item, ``"key_file"`` will also
-          be present
-
-        To override these settings, one may subclass this class, call this
-        method and use the above logic to change parameters as desired. For
-        example, if one wishes to use a custom :py:class:`ssl.SSLContext` one
-        must both set ``"ssl_context"`` and based on what else they require,
-        alter the other keys to ensure the desired behaviour.
-
-        :param request:
-            The PreparedRequest being sent over the connection.
-        :type request:
-            :class:`~requests.models.PreparedRequest`
-        :param verify:
-            Either a boolean, in which case it controls whether
-            we verify the server's TLS certificate, or a string, in which case it
-            must be a path to a CA bundle to use.
-        :param cert:
-            (optional) Any user-provided SSL certificate for client
-            authentication (a.k.a., mTLS). This may be a string (i.e., just
-            the path to a file which holds both certificate and key) or a
-            tuple of length 2 with the certificate file path and key file
-            path.
-        :returns:
-            A tuple of two dictionaries. The first is the "host parameters"
-            portion of the Pool Key including scheme, hostname, and port. The
-            second is a dictionary of SSLContext related parameters.
+        The TLS settings hold ``cert_reqs``, CERT_NONE when ``verify`` is
+        False; ``ca_certs``, or ``ca_cert_dir`` for a directory, when
+        ``verify`` is a path; and ``cert_file``, with ``key_file`` when
+        ``cert`` is a pair, for a client certificate.
         """
         return _urllib3_request_context(request, verify, cert, self.poolmanager)
 
@@ -459,27 +329,9 @@ class HTTPAdapter(BaseAdapter):
         proxies: dict[str, str] | None = None,
         cert: _t.CertType = None,
     ) -> HTTPConnectionPool:
-        """Returns a urllib3 connection for the given request and TLS settings.
-        This should not be called from user code, and is only exposed for use
-        when subclassing the :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        :param request:
-            The :class:`PreparedRequest <PreparedRequest>` object to be sent
-            over the connection.
-        :param verify:
-            Either a boolean, in which case it controls whether we verify the
-            server's TLS certificate, or a string, in which case it must be a
-            path to a CA bundle to use.
-        :param proxies:
-            (optional) The proxies dictionary to apply to the request.
-        :param cert:
-            (optional) Any user-provided SSL certificate to be used for client
-            authentication (a.k.a., mTLS).
-        :rtype:
-            urllib3.HTTPConnectionPool
+        """The urllib3 connection pool for a request and its TLS settings,
+        through a proxy when one applies.
         """
-        assert _is_prepared(request)
-
         proxy = select_proxy(request.url, proxies)
         try:
             host_params, pool_kwargs = self.build_connection_pool_key_attributes(
@@ -489,75 +341,28 @@ class HTTPAdapter(BaseAdapter):
             )
         except ValueError as e:
             raise InvalidURL(e, request=request)
-        if proxy:
-            proxy = prepend_scheme_if_needed(proxy, "http")
-            proxy_url = parse_url(proxy)
-            if not proxy_url.host:
-                raise InvalidProxyURL(
-                    "Please check proxy URL. It is malformed "
-                    "and could be missing the host."
-                )
-            proxy_manager = self.proxy_manager_for(proxy)
-            conn = proxy_manager.connection_from_host(
-                **host_params, pool_kwargs=pool_kwargs
-            )
-        else:
-            # Only scheme should be lower case
-            conn = self.poolmanager.connection_from_host(
-                **host_params, pool_kwargs=pool_kwargs
-            )
-
-        return conn
+        manager = self.proxy_manager_for(_checked_proxy(proxy)) if proxy else self.poolmanager
+        return manager.connection_from_host(**host_params, pool_kwargs=pool_kwargs)
 
     def get_connection(
         self, url: str, proxies: dict[str, str] | None = None
     ) -> HTTPConnectionPool:
-        """DEPRECATED: Users should move to `get_connection_with_tls_context`
-        for all subclasses of HTTPAdapter using Requests>=2.32.2.
-
-        Returns a urllib3 connection for the given URL. This should not be
-        called from user code, and is only exposed for use when subclassing the
-        :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        :param url: The URL to connect to.
-        :param proxies: (optional) A Requests-style dictionary of proxies used on this request.
-        :rtype: urllib3.HTTPConnectionPool
-        """
+        """Deprecated: subclasses move to ``get_connection_with_tls_context``."""
         warnings.warn(
-            (
-                "`get_connection` has been deprecated in favor of "
-                "`get_connection_with_tls_context`. Custom HTTPAdapter subclasses "
-                "will need to migrate for Requests>=2.32.2. Please see "
-                "https://github.com/psf/requests/pull/6710 for more details."
-            ),
+            "`get_connection` has been deprecated in favor of "
+            "`get_connection_with_tls_context`. Custom HTTPAdapter subclasses "
+            "will need to migrate for Requests>=2.32.2. Please see "
+            "https://github.com/psf/requests/pull/6710 for more details.",
             DeprecationWarning,
         )
         proxy = select_proxy(url, proxies)
-
         if proxy:
-            proxy = prepend_scheme_if_needed(proxy, "http")
-            proxy_url = parse_url(proxy)
-            if not proxy_url.host:
-                raise InvalidProxyURL(
-                    "Please check proxy URL. It is malformed "
-                    "and could be missing the host."
-                )
-            proxy_manager = self.proxy_manager_for(proxy)
-            conn = proxy_manager.connection_from_url(url)
-        else:
-            # Only scheme should be lower case
-            parsed = urlparse(url)
-            url = parsed.geturl()
-            conn = self.poolmanager.connection_from_url(url)
-
-        return conn
+            return self.proxy_manager_for(_checked_proxy(proxy)).connection_from_url(url)
+        # geturl() lower-cases the scheme, and nothing else
+        return self.poolmanager.connection_from_url(urlparse(url).geturl())
 
     def close(self) -> None:
-        """Disposes of any internal state.
-
-        Currently, this closes the PoolManager and any active ProxyManager,
-        which closes any pooled connections.
-        """
+        """Close the pooled connections, those of the proxies too."""
         self.poolmanager.clear()
         for proxy in self.proxy_manager.values():
             proxy.clear()
@@ -565,70 +370,31 @@ class HTTPAdapter(BaseAdapter):
     def request_url(
         self, request: PreparedRequest, proxies: dict[str, str] | None
     ) -> str:
-        """Obtain the url to use when making the final request.
-
-        If the message is being sent through a HTTP proxy, the full URL has to
-        be used. Otherwise, we should only use the path portion of the URL.
-
-        This should not be called from user code, and is only exposed for use
-        when subclassing the
-        :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        :param request: The :class:`PreparedRequest <PreparedRequest>` being sent.
-        :param proxies: A dictionary of schemes or schemes and hosts to proxy URLs.
-        :rtype: str
+        """The URL for the request line: the path, or the whole URL when the
+        request goes through an HTTP proxy without a tunnel.
         """
-        assert _is_prepared(request)
-
         proxy = select_proxy(request.url, proxies)
-        scheme = urlparse(request.url).scheme
-
-        is_proxied_http_request = proxy and scheme != "https"
-        using_socks_proxy = False
-        if proxy:
-            proxy_scheme = urlparse(proxy).scheme.lower()
-            using_socks_proxy = proxy_scheme.startswith("socks")
-
-        url = request.path_url
-
-        if is_proxied_http_request and not using_socks_proxy:
-            url = urldefragauth(request.url)
-
-        return url
+        if (
+            proxy
+            and urlparse(request.url).scheme != "https"
+            and not urlparse(proxy).scheme.lower().startswith("socks")
+        ):
+            return urldefragauth(request.url)
+        return request.path_url
 
     def add_headers(self, request: PreparedRequest, **kwargs: Any) -> None:
-        """Add any headers needed by the connection. As of v2.0 this does
-        nothing by default, but is left for overriding by users that subclass
-        the :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        This should not be called from user code, and is only exposed for use
-        when subclassing the
-        :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        :param request: The :class:`PreparedRequest <PreparedRequest>` to add headers to.
-        :param kwargs: The keyword arguments from the call to send().
+        """Does nothing; a subclass may add headers here. ``kwargs`` are the
+        keyword arguments of ``send``.
         """
-        pass
 
     def proxy_headers(self, proxy: str) -> dict[str, str]:
-        """Returns a dictionary of the headers to add to any request sent
-        through a proxy. This works with urllib3 magic to ensure that they are
-        correctly sent to the proxy, rather than in a tunnelled request if
-        CONNECT is being used.
-
-        This should not be called from user code, and is only exposed for use
-        when subclassing the
-        :class:`HTTPAdapter <requests.adapters.HTTPAdapter>`.
-
-        :param proxy: The url of the proxy being used for this request.
-        :rtype: dict
+        """The headers for the proxy itself, which urllib3 keeps out of a
+        tunnelled request.
         """
         headers: dict[str, str] = {}
         username, password = get_auth_from_url(proxy)
-
         if username:
             headers["Proxy-Authorization"] = _basic_auth_str(username, password)
-
         return headers
 
     def send(
@@ -640,24 +406,14 @@ class HTTPAdapter(BaseAdapter):
         cert: _t.CertType = None,
         proxies: dict[str, str] | None = None,
     ) -> Response:
-        """Sends PreparedRequest object. Returns Response object.
+        """Send a prepared request and return its response.
 
-        :param request: The :class:`PreparedRequest <PreparedRequest>` being sent.
-        :param stream: (optional) Whether to stream the request content.
-        :param timeout: (optional) How long to wait for the server to send
-            data before giving up, as a float, or a :ref:`(connect timeout,
-            read timeout) <timeouts>` tuple.
-        :type timeout: float or tuple or urllib3 Timeout object
-        :param verify: (optional) Either a boolean, in which case it controls whether
-            we verify the server's TLS certificate, or a string, in which case it
-            must be a path to a CA bundle to use
-        :param cert: (optional) Any user-provided SSL certificate to be trusted.
-        :param proxies: (optional) The proxies dictionary to apply to the request.
-        :rtype: requests.Response
+        :param timeout: seconds to wait for the server to send data, a
+            (connect timeout, read timeout) tuple or a urllib3 Timeout.
+        :param verify: whether to verify the TLS certificate of the server,
+            or the path of a CA bundle.
+        :param cert: path of a client certificate file, or a (cert, key) pair.
         """
-
-        assert _is_prepared(request)
-
         try:
             conn = self.get_connection_with_tls_context(
                 request, verify, proxies=proxies, cert=cert
@@ -681,68 +437,60 @@ class HTTPAdapter(BaseAdapter):
         if isinstance(timeout, tuple):
             try:
                 connect, read = timeout
-                resolved_timeout = TimeoutSauce(connect=connect, read=read)
+                timeout = TimeoutSauce(connect=connect, read=read)
             except ValueError:
                 raise ValueError(
                     f"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, "
                     f"or a single float to set both timeouts to the same value."
                 )
-        elif isinstance(timeout, TimeoutSauce):
-            resolved_timeout = timeout
-        else:
-            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)
+        elif not isinstance(timeout, TimeoutSauce):
+            timeout = TimeoutSauce(connect=timeout, read=timeout)
 
         try:
             resp = conn.urlopen(
                 method=request.method,
                 url=url,
-                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]
-                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072
+                body=request.body,
+                headers=request.headers,
                 redirect=False,
                 assert_same_host=False,
                 preload_content=False,
                 decode_content=False,
                 retries=self.max_retries,
-                timeout=resolved_timeout,
+                timeout=timeout,
                 chunked=chunked,
             )
 
-        except (ProtocolError, OSError) as err:
-            raise ConnectionError(err, request=request)
-
-        except MaxRetryError as e:
-            if isinstance(e.reason, ConnectTimeoutError):
-                # TODO: Remove this in 3.0.0: see #2811
-                if not isinstance(e.reason, NewConnectionError):
-                    raise ConnectTimeout(e, request=request)
-
-            if isinstance(e.reason, ResponseError):
-                raise RetryError(e, request=request)
-
-            if isinstance(e.reason, _ProxyError):
-                raise ProxyError(e, request=request)
-
-            if isinstance(e.reason, _SSLError):
-                # This branch is for urllib3 v1.22 and later.
-                raise SSLError(e, request=request)
-
+        except (ProtocolError, OSError, ClosedPoolError) as e:
             raise ConnectionError(e, request=request)
 
-        except ClosedPoolError as e:
+        except MaxRetryError as e:
+            reason = e.reason
+            # In urllib3 1.x a NewConnectionError is a ConnectTimeoutError too (issue 2811).
+            if isinstance(reason, ConnectTimeoutError) and not isinstance(
+                reason, NewConnectionError
+            ):
+                raise ConnectTimeout(e, request=request)
+            for urllib3_error, error in (
+                (ResponseError, RetryError),
+                (_ProxyError, ProxyError),
+                (_SSLError, SSLError),
+            ):
+                if isinstance(reason, urllib3_error):
+                    raise error(e, request=request)
             raise ConnectionError(e, request=request)
 
         except _ProxyError as e:
             raise ProxyError(e)
 
         except (_SSLError, _HTTPError) as e:
-            if isinstance(e, _SSLError):
-                # This branch is for urllib3 versions earlier than v1.22
-                raise SSLError(e, request=request)
-            elif isinstance(e, ReadTimeoutError):
-                raise ReadTimeout(e, request=request)
-            elif isinstance(e, _InvalidHeader):
-                raise InvalidHeader(e, request=request)
-            else:
-                raise
+            for urllib3_error, error in (
+                (_SSLError, SSLError),
+                (ReadTimeoutError, ReadTimeout),
+                (_InvalidHeader, InvalidHeader),
+            ):
+                if isinstance(e, urllib3_error):
+                    raise error(e, request=request)
+            raise
 
         return self.build_response(request, resp)

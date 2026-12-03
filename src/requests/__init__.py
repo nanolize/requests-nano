@@ -1,43 +1,4 @@
-#   __
-#  /__)  _  _     _   _ _/   _
-# / (   (- (/ (/ (- _)  /  _)
-#          /
-
-"""
-Requests HTTP Library
-~~~~~~~~~~~~~~~~~~~~~
-
-Requests is an HTTP library, written in Python, for human beings.
-Basic GET usage:
-
-   >>> import requests
-   >>> r = requests.get('https://www.python.org')
-   >>> r.status_code
-   200
-   >>> b'Python is a programming language' in r.content
-   True
-
-... or POST:
-
-   >>> payload = dict(key1='value1', key2='value2')
-   >>> r = requests.post('https://httpbin.org/post', data=payload)
-   >>> print(r.text)
-   {
-     ...
-     "form": {
-       "key1": "value1",
-       "key2": "value2"
-     },
-     ...
-   }
-
-The other HTTP methods are supported - see `requests.api`. Full documentation
-is at <https://requests.readthedocs.io>.
-
-:copyright: (c) 2017 by Kenneth Reitz.
-:license: Apache 2.0, see LICENSE for more details.
-"""
-
+# Copyright (c) 2017 by Kenneth Reitz. License: Apache 2.0, see LICENSE.
 from __future__ import annotations
 
 import warnings
@@ -57,37 +18,35 @@ except ImportError:
     chardet_version = None
 
 
+def _version_triple(version: str) -> tuple[int, int, int]:
+    major, minor, patch = version.split(".")[:3]
+    return int(major), int(minor), int(patch)
+
+
 def check_compatibility(
     urllib3_version: str,
     chardet_version: str | None,
     charset_normalizer_version: str | None,
 ) -> None:
-    urllib3_version_list = urllib3_version.split(".")[:3]
-    assert urllib3_version_list != ["dev"]  # Verify urllib3 isn't installed from git.
-
-    # Sometimes, urllib3 only reports its version as 16.1.
-    if len(urllib3_version_list) == 2:
-        urllib3_version_list.append("0")
-
-    # Check urllib3 for compatibility.
-    major, minor, patch = urllib3_version_list  # noqa: F811
-    major, minor, patch = int(major), int(minor), int(patch)
-    # urllib3 >= 1.21.1
+    """Assert the supported versions: urllib3 >= 1.21.1 and chardet >= 3.0.2,
+    < 8.0.0 or else charset_normalizer >= 2.0.0, < 4.0.0; warn when there is
+    neither of the two.
+    """
+    parts = urllib3_version.split(".")[:3]
+    # a urllib3 installed from git
+    assert parts != ["dev"]
+    # urllib3 may give its version as 16.1
+    if len(parts) == 2:
+        parts.append("0")
+    major, minor, _ = map(int, parts)
     assert major >= 1
     if major == 1:
         assert minor >= 21
 
-    # Check charset_normalizer for compatibility.
     if chardet_version:
-        major, minor, patch = chardet_version.split(".")[:3]
-        major, minor, patch = int(major), int(minor), int(patch)
-        # chardet_version >= 3.0.2, < 8.0.0
-        assert (3, 0, 2) <= (major, minor, patch) < (8, 0, 0)
+        assert (3, 0, 2) <= _version_triple(chardet_version) < (8, 0, 0)
     elif charset_normalizer_version:
-        major, minor, patch = charset_normalizer_version.split(".")[:3]
-        major, minor, patch = int(major), int(minor), int(patch)
-        # charset_normalizer >= 2.0.0 < 4.0.0
-        assert (2, 0, 0) <= (major, minor, patch) < (4, 0, 0)
+        assert (2, 0, 0) <= _version_triple(charset_normalizer_version) < (4, 0, 0)
     else:
         warnings.warn(
             "Unable to find acceptable character detection dependency "
@@ -97,23 +56,21 @@ def check_compatibility(
 
 
 def _check_cryptography(cryptography_version: str) -> None:
-    # cryptography < 1.3.4
     try:
-        cryptography_version_list = list(map(int, cryptography_version.split(".")))
+        version = list(map(int, cryptography_version.split(".")))
     except ValueError:
         return
 
-    if cryptography_version_list < [1, 3, 4]:
-        warning = f"Old version of cryptography ({cryptography_version_list}) may cause slowdown."
-        warnings.warn(warning, RequestsDependencyWarning)
+    if version < [1, 3, 4]:
+        warnings.warn(
+            f"Old version of cryptography ({version}) may cause slowdown.",
+            RequestsDependencyWarning,
+        )
 
 
-# Check imported dependencies for compatibility.
 try:
     check_compatibility(
-        urllib3.__version__,
-        chardet_version,
-        charset_normalizer_version,
+        urllib3.__version__, chardet_version, charset_normalizer_version
     )
 except (AssertionError, ValueError):
     warnings.warn(
@@ -123,9 +80,8 @@ except (AssertionError, ValueError):
         RequestsDependencyWarning,
     )
 
-# Attempt to enable urllib3's fallback for SNI support
-# if the standard library doesn't support SNI or the
-# 'ssl' library isn't available.
+# Without SNI in the standard library, or without ssl, urllib3 falls back on
+# pyOpenSSL.
 try:
     try:
         import ssl
@@ -137,21 +93,16 @@ try:
 
         pyopenssl.inject_into_urllib3()
 
-        # Check cryptography version
-        from cryptography import (
-            __version__ as cryptography_version,
-        )
+        from cryptography import __version__ as cryptography_version
 
         _check_cryptography(cryptography_version)
 except ImportError:
     pass
 
-# urllib3's DependencyWarnings should be silenced.
 from urllib3.exceptions import DependencyWarning
 
 warnings.simplefilter("ignore", DependencyWarning)
 
-# Set default logging handler to avoid "No handler found" warnings.
 import logging
 from logging import NullHandler
 
@@ -213,7 +164,8 @@ __all__ = (
     "utils",
 )
 
+# No "No handler found" warnings for applications that do not configure logging.
 logging.getLogger(__name__).addHandler(NullHandler())
 
-# FileModeWarnings go off per the default.
+# A FileModeWarning is a DeprecationWarning, which is ignored by default.
 warnings.simplefilter("default", FileModeWarning, append=True)

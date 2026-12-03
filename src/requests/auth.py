@@ -1,10 +1,3 @@
-"""
-requests.auth
-~~~~~~~~~~~~~
-
-This module contains the authentication handlers for Requests.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +7,7 @@ import threading
 import time
 import warnings
 from base64 import b64encode
-from typing import TYPE_CHECKING, Any, Final, cast, overload
+from typing import TYPE_CHECKING, Any, overload
 
 from ._internal_utils import to_native_string
 from .compat import basestring, str, urlparse
@@ -22,26 +15,24 @@ from .cookies import extract_cookies_to_jar
 from .utils import parse_dict_header
 
 if TYPE_CHECKING:
-    from http.cookiejar import CookieJar
-    from typing import Any
-
     from .models import PreparedRequest, Response
 
-CONTENT_TYPE_FORM_URLENCODED: Final = "application/x-www-form-urlencoded"
-CONTENT_TYPE_MULTI_PART: Final = "multipart/form-data"
+CONTENT_TYPE_FORM_URLENCODED = "application/x-www-form-urlencoded"
+CONTENT_TYPE_MULTI_PART = "multipart/form-data"
+
+# Digest algorithm -> hashlib constructor
+_DIGEST_HASHES = {
+    "MD5": "md5",
+    "MD5-SESS": "md5",
+    "SHA": "sha1",
+    "SHA-256": "sha256",
+    "SHA-512": "sha512",
+}
 
 
 def _basic_auth_str(username: bytes | str, password: bytes | str) -> str:
-    """Returns a Basic Auth string."""
-
-    # "I want us to put a big-ol' comment on top of it that
-    # says that this behaviour is dumb but we need to preserve
-    # it because people are relying on it."
-    #    - Lukasa
-    #
-    # These are here solely to maintain backwards compatibility
-    # for things like ints. This will be removed in 3.0.0.
-    if not isinstance(username, basestring):  # runtime guard for non-str/bytes
+    # Values that are neither str nor bytes (ints, say) still work until 3.0.0.
+    if not isinstance(username, basestring):
         warnings.warn(
             "Non-string usernames will no longer be supported in Requests "
             f"3.0.0. Please convert the object you've passed in ({username!r}) to "
@@ -50,8 +41,7 @@ def _basic_auth_str(username: bytes | str, password: bytes | str) -> str:
             category=DeprecationWarning,
         )
         username = str(username)
-
-    if not isinstance(password, basestring):  # runtime guard for non-str/bytes
+    if not isinstance(password, basestring):
         warnings.warn(
             "Non-string passwords will no longer be supported in Requests "
             f"3.0.0. Please convert the object you've passed in ({type(password)!r}) to "
@@ -60,31 +50,27 @@ def _basic_auth_str(username: bytes | str, password: bytes | str) -> str:
             category=DeprecationWarning,
         )
         password = str(password)
-    # -- End Removal --
 
-    if isinstance(username, str):
-        username = username.encode("latin1")
-
-    if isinstance(password, str):
-        password = password.encode("latin1")
-
-    authstr = "Basic " + to_native_string(
-        b64encode(b":".join((username, password))).strip()
+    credentials = b":".join(
+        part.encode("latin1") if isinstance(part, str) else part
+        for part in (username, password)
     )
-
-    return authstr
+    return "Basic " + to_native_string(b64encode(credentials).strip())
 
 
 class AuthBase:
-    """Base class that all auth implementations derive from"""
-
     def __call__(self, r: PreparedRequest) -> PreparedRequest:
         raise NotImplementedError("Auth hooks must be callable.")
 
 
-class HTTPBasicAuth(AuthBase):
-    """Attaches HTTP Basic Authentication to the given Request object."""
+def _same_credentials(auth: Any, other: object) -> bool:
+    return all(
+        getattr(auth, name) == getattr(other, name, None)
+        for name in ("username", "password")
+    )
 
+
+class HTTPBasicAuth(AuthBase):
     username: bytes | str
     password: bytes | str
 
@@ -98,12 +84,7 @@ class HTTPBasicAuth(AuthBase):
         self.password = password
 
     def __eq__(self, other: object) -> bool:
-        return all(
-            [
-                self.username == getattr(other, "username", None),
-                self.password == getattr(other, "password", None),
-            ]
-        )
+        return _same_credentials(self, other)
 
     def __ne__(self, other: Any) -> bool:
         return not self == other
@@ -114,24 +95,16 @@ class HTTPBasicAuth(AuthBase):
 
 
 class HTTPProxyAuth(HTTPBasicAuth):
-    """Attaches HTTP Proxy Authentication to a given Request object."""
-
     def __call__(self, r: PreparedRequest) -> PreparedRequest:
         r.headers["Proxy-Authorization"] = _basic_auth_str(self.username, self.password)
         return r
 
 
 class HTTPDigestAuth(AuthBase):
-    """Attaches HTTP Digest Authentication to the given Request object."""
-
+    # The challenge, nonce count, body position and 401 count are per thread.
     username: bytes | str
     password: bytes | str
     _thread_local: threading.local
-    last_nonce: str
-    nonce_count: int
-    chal: dict[str, str]
-    pos: int | None
-    num_401_calls: int | None
 
     @overload
     def __init__(self, username: str, password: str) -> None: ...
@@ -141,214 +114,140 @@ class HTTPDigestAuth(AuthBase):
     def __init__(self, username: bytes | str, password: bytes | str) -> None:
         self.username = username
         self.password = password
-        # Keep state in per-thread local storage
         self._thread_local = threading.local()
 
     def init_per_thread_state(self) -> None:
-        # Ensure state is initialized just once per-thread
-        if not hasattr(self._thread_local, "init"):
-            self._thread_local.init = True
-            self._thread_local.last_nonce = ""
-            self._thread_local.nonce_count = 0
-            self._thread_local.chal = {}
-            self._thread_local.pos = None
-            self._thread_local.num_401_calls = None
+        state = self._thread_local
+        if not hasattr(state, "init"):
+            state.init = True
+            state.last_nonce = ""
+            state.nonce_count = 0
+            state.chal = {}
+            state.pos = None
+            state.num_401_calls = None
 
     def build_digest_header(self, method: str, url: str) -> str | None:
-        """
-        :rtype: str
-        """
+        state = self._thread_local
+        chal = state.chal
+        realm = chal["realm"]
+        nonce = chal["nonce"]
+        qop = chal.get("qop")
+        algorithm = chal.get("algorithm")
+        opaque = chal.get("opaque")
 
-        realm = self._thread_local.chal["realm"]
-        nonce = self._thread_local.chal["nonce"]
-        qop = self._thread_local.chal.get("qop")
-        algorithm = self._thread_local.chal.get("algorithm")
-        opaque = self._thread_local.chal.get("opaque")
-        hash_utf8 = None
-
-        if algorithm is None:
-            _algorithm = "MD5"
-        else:
-            _algorithm = algorithm.upper()
-        # lambdas assume digest modules are imported at the top level
-        if _algorithm == "MD5" or _algorithm == "MD5-SESS":
-
-            def md5_utf8(x: str | bytes) -> str:
-                if isinstance(x, str):
-                    x = x.encode("utf-8")
-                return hashlib.md5(x, usedforsecurity=False).hexdigest()
-
-            hash_utf8 = md5_utf8
-        elif _algorithm == "SHA":
-
-            def sha_utf8(x: str | bytes) -> str:
-                if isinstance(x, str):
-                    x = x.encode("utf-8")
-                return hashlib.sha1(x, usedforsecurity=False).hexdigest()
-
-            hash_utf8 = sha_utf8
-        elif _algorithm == "SHA-256":
-
-            def sha256_utf8(x: str | bytes) -> str:
-                if isinstance(x, str):
-                    x = x.encode("utf-8")
-                return hashlib.sha256(x, usedforsecurity=False).hexdigest()
-
-            hash_utf8 = sha256_utf8
-        elif _algorithm == "SHA-512":
-
-            def sha512_utf8(x: str | bytes) -> str:
-                if isinstance(x, str):
-                    x = x.encode("utf-8")
-                return hashlib.sha512(x, usedforsecurity=False).hexdigest()
-
-            hash_utf8 = sha512_utf8
-
-        if hash_utf8 is None:
+        algorithm_name = "MD5" if algorithm is None else algorithm.upper()
+        if algorithm_name not in _DIGEST_HASHES:
             return None
 
-        def KD(s: str, d: str) -> str:
-            return hash_utf8(f"{s}:{d}")
+        def digest(text: str) -> str:
+            hasher = getattr(hashlib, _DIGEST_HASHES[algorithm_name])
+            return hasher(text.encode("utf-8"), usedforsecurity=False).hexdigest()
 
-        # XXX not implemented yet
-        entdig = None
-        p_parsed = urlparse(url)
-        #: path is request-uri defined in RFC 2616 which should not be empty
-        path = p_parsed.path or "/"
-        if p_parsed.query:
-            path += f"?{p_parsed.query}"
+        parsed = urlparse(url)
+        # the request-uri must not be empty
+        path = parsed.path or "/"
+        if parsed.query:
+            path += f"?{parsed.query}"
 
-        A1 = f"{self.username}:{realm}:{self.password}"
-        A2 = f"{method}:{path}"
+        ha1 = digest(f"{self.username}:{realm}:{self.password}")
+        ha2 = digest(f"{method}:{path}")
 
-        HA1 = hash_utf8(A1)
-        HA2 = hash_utf8(A2)
-
-        if nonce == self._thread_local.last_nonce:
-            self._thread_local.nonce_count += 1
+        if nonce == state.last_nonce:
+            state.nonce_count += 1
         else:
-            self._thread_local.nonce_count = 1
-        ncvalue = f"{self._thread_local.nonce_count:08x}"
-        s = str(self._thread_local.nonce_count).encode("utf-8")
-        s += nonce.encode("utf-8")
-        s += time.ctime().encode("utf-8")
-        s += os.urandom(8)
-
-        cnonce = hashlib.sha1(s, usedforsecurity=False).hexdigest()[:16]
-        if _algorithm == "MD5-SESS":
-            HA1 = hash_utf8(f"{HA1}:{nonce}:{cnonce}")  # type: ignore[reportConstantRedefinition]  # RFC 2617 terminology
+            state.nonce_count = 1
+        ncvalue = f"{state.nonce_count:08x}"
+        seed = (
+            str(state.nonce_count).encode("utf-8")
+            + nonce.encode("utf-8")
+            + time.ctime().encode("utf-8")
+            + os.urandom(8)
+        )
+        cnonce = hashlib.sha1(seed, usedforsecurity=False).hexdigest()[:16]
+        if algorithm_name == "MD5-SESS":
+            ha1 = digest(f"{ha1}:{nonce}:{cnonce}")
 
         if not qop:
-            respdig = KD(HA1, f"{nonce}:{HA2}")
+            response = digest(f"{ha1}:{nonce}:{ha2}")
         elif qop == "auth" or "auth" in qop.split(","):
-            noncebit = f"{nonce}:{ncvalue}:{cnonce}:auth:{HA2}"
-            respdig = KD(HA1, noncebit)
+            response = digest(f"{ha1}:{nonce}:{ncvalue}:{cnonce}:auth:{ha2}")
         else:
-            # XXX handle auth-int.
+            # auth-int is not supported
             return None
 
-        self._thread_local.last_nonce = nonce
+        state.last_nonce = nonce
 
-        # XXX should the partial digests be encoded too?
-        base = (
+        header = (
             f'username="{self.username}", realm="{realm}", nonce="{nonce}", '
-            f'uri="{path}", response="{respdig}"'
+            f'uri="{path}", response="{response}"'
         )
         if opaque:
-            base += f', opaque="{opaque}"'
+            header += f', opaque="{opaque}"'
         if algorithm:
-            base += f', algorithm="{algorithm}"'
-        if entdig:
-            base += f', digest="{entdig}"'
+            header += f', algorithm="{algorithm}"'
         if qop:
-            base += f', qop="auth", nc={ncvalue}, cnonce="{cnonce}"'
-
-        return f"Digest {base}"
+            header += f', qop="auth", nc={ncvalue}, cnonce="{cnonce}"'
+        return f"Digest {header}"
 
     def handle_redirect(self, r: Response, **kwargs: Any) -> None:
-        """Reset num_401_calls counter on redirects."""
         if r.is_redirect:
             self._thread_local.num_401_calls = 1
 
     def handle_401(self, r: Response, **kwargs: Any) -> Response:
-        """
-        Takes the given response and tries digest-auth, if needed.
-
-        :rtype: requests.Response
-        """
-
-        # If response is not 4xx, do not auth
-        # See https://github.com/psf/requests/issues/3772
+        state = self._thread_local
         if not 400 <= r.status_code < 500:
-            self._thread_local.num_401_calls = 1
+            state.num_401_calls = 1
             return r
 
-        if self._thread_local.pos is not None:
-            # Rewind the file position indicator of the body to where
-            # it was to resend the request.
-            if (seek := getattr(r.request.body, "seek", None)) is not None:
-                seek(self._thread_local.pos)
-        s_auth = r.headers.get("www-authenticate", "")
+        if state.pos is not None:
+            # the body is sent again from where it started
+            seek = getattr(r.request.body, "seek", None)
+            if seek is not None:
+                seek(state.pos)
+        challenge = r.headers.get("www-authenticate", "")
 
-        if "digest" in s_auth.lower() and self._thread_local.num_401_calls < 2:
-            self._thread_local.num_401_calls += 1
-            pat = re.compile(r"digest ", flags=re.IGNORECASE)
-            self._thread_local.chal = parse_dict_header(pat.sub("", s_auth, count=1))
+        if "digest" in challenge.lower() and state.num_401_calls < 2:
+            state.num_401_calls += 1
+            state.chal = parse_dict_header(
+                re.sub(r"digest ", "", challenge, count=1, flags=re.IGNORECASE)
+            )
 
-            # Consume content and release the original connection
-            # to allow our new request to reuse the same one.
+            # Reading the content frees the connection for the retry.
             r.content
             r.close()
             prep = r.request.copy()
-            cookie_jar = cast("CookieJar", prep._cookies)
-            extract_cookies_to_jar(cookie_jar, r.request, r.raw)
-            prep.prepare_cookies(cookie_jar)
+            extract_cookies_to_jar(prep._cookies, r.request, r.raw)
+            prep.prepare_cookies(prep._cookies)
 
-            _digest_auth = self.build_digest_header(
-                cast(str, prep.method), cast(str, prep.url)
-            )
-            if _digest_auth:
-                prep.headers["Authorization"] = _digest_auth
-            _r = r.connection.send(prep, **kwargs)
-            _r.history.append(r)
-            _r.request = prep
+            authorization = self.build_digest_header(prep.method, prep.url)
+            if authorization:
+                prep.headers["Authorization"] = authorization
+            retried = r.connection.send(prep, **kwargs)
+            retried.history.append(r)
+            retried.request = prep
+            return retried
 
-            return _r
-
-        self._thread_local.num_401_calls = 1
+        state.num_401_calls = 1
         return r
 
     def __call__(self, r: PreparedRequest) -> PreparedRequest:
-        # Initialize per-thread state, if needed
         self.init_per_thread_state()
-        # If we have a saved nonce, skip the 401
-        if self._thread_local.last_nonce:
-            _digest_auth = self.build_digest_header(
-                cast(str, r.method), cast(str, r.url)
-            )
-            if _digest_auth:
-                r.headers["Authorization"] = _digest_auth
-        if (tell := getattr(r.body, "tell", None)) is not None:
-            self._thread_local.pos = tell()
-        else:
-            # In the case of HTTPDigestAuth being reused and the body of
-            # the previous request was a file-like object, pos has the
-            # file position of the previous body. Ensure it's set to
-            # None.
-            self._thread_local.pos = None
+        state = self._thread_local
+        # With a nonce from an earlier challenge the 401 round trip is skipped.
+        if state.last_nonce:
+            authorization = self.build_digest_header(r.method, r.url)
+            if authorization:
+                r.headers["Authorization"] = authorization
+        # None also clears the position a previous request's body left.
+        tell = getattr(r.body, "tell", None)
+        state.pos = None if tell is None else tell()
         r.register_hook("response", self.handle_401)
         r.register_hook("response", self.handle_redirect)
-        self._thread_local.num_401_calls = 1
-
+        state.num_401_calls = 1
         return r
 
     def __eq__(self, other: object) -> bool:
-        return all(
-            [
-                self.username == getattr(other, "username", None),
-                self.password == getattr(other, "password", None),
-            ]
-        )
+        return _same_credentials(self, other)
 
     def __ne__(self, other: Any) -> bool:
         return not self == other

@@ -1,28 +1,13 @@
-"""
-requests.models
-~~~~~~~~~~~~~~~
-
-This module contains the primary objects that power Requests.
-"""
-
 from __future__ import annotations
 
 import datetime
 
-# Import encoding now, to avoid implicit import later.
-# Implicit import within threads may cause LookupError when standard library is in a ZIP,
-# such as in Embedded Python. See https://github.com/psf/requests/issues/3578.
+# Imported now: an implicit import inside a thread can fail when the standard
+# library is in a zip file (issue 3578).
 import encodings.idna  # noqa: F401
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from io import UnsupportedOperation
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Final,
-    Literal,
-    cast,
-    overload,
-)
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from urllib3.exceptions import (
     DecodeError,
@@ -49,11 +34,7 @@ from .compat import (
     urlunparse,
 )
 from .compat import json as complexjson
-from .cookies import (
-    _copy_cookie_jar,
-    cookiejar_from_dict,
-    get_cookie_header,
-)
+from .cookies import _copy_cookie_jar, cookiejar_from_dict, get_cookie_header
 from .exceptions import (
     ChunkedEncodingError,
     ConnectionError,
@@ -90,14 +71,13 @@ if TYPE_CHECKING:
     from .adapters import HTTPAdapter
     from .cookies import RequestsCookieJar
 
-#: The set of HTTP status codes that indicate an automatically
-#: processable redirect.
-REDIRECT_STATI: Final[tuple[int, ...]] = (  # type: ignore[assignment]
-    codes.moved,  # 301
-    codes.found,  # 302
-    codes.other,  # 303
-    codes.temporary_redirect,  # 307
-    codes.permanent_redirect,  # 308
+# The statuses of redirects that are followed automatically.
+REDIRECT_STATI: tuple[int, ...] = (
+    codes.moved,
+    codes.found,
+    codes.other,
+    codes.temporary_redirect,
+    codes.permanent_redirect,
 )
 
 DEFAULT_REDIRECT_LIMIT: int = 30
@@ -105,29 +85,24 @@ CONTENT_CHUNK_SIZE: int = 10 * 1024
 ITER_CHUNK_SIZE: int = 512
 
 
+def _utf8(value: Any) -> Any:
+    return value.encode("utf-8") if isinstance(value, str) else value
+
+
+def _as_values(value: Any) -> Any:
+    if isinstance(value, basestring) or not hasattr(value, "__iter__"):
+        return [value]
+    return value
+
+
 class RequestEncodingMixin:
     url: str | None
 
     @property
     def path_url(self) -> str:
-        """Build the path URL to use."""
-
-        url: list[str] = []
-
-        p = urlsplit(cast(str, self.url))
-
-        path = p.path
-        if not path:
-            path = "/"
-
-        url.append(path)
-
-        query = p.query
-        if query:
-            url.append("?")
-            url.append(query)
-
-        return "".join(url)
+        parts = urlsplit(self.url)
+        path = parts.path or "/"
+        return f"{path}?{parts.query}" if parts.query else path
 
     @overload
     @staticmethod
@@ -151,104 +126,71 @@ class RequestEncodingMixin:
     def _encode_params(
         data: _t.EncodableDataType,
     ) -> str | bytes | _t.SupportsRead[str | bytes]:
-        """Encode parameters in a piece of data.
-
-        Will successfully encode parameters when passed as a dict or a list of
-        2-tuples. Order is retained if data is a list of 2-tuples but arbitrary
-        if parameters are supplied as a dict.
+        """Form-encode a mapping or an iterable of pairs; strings, readable
+        objects and anything not iterable come back unchanged.
         """
-
-        if isinstance(data, (str, bytes)):
+        if (
+            isinstance(data, (str, bytes))
+            or _t.has_read(data)
+            or not hasattr(data, "__iter__")
+        ):
             return data
-        elif _t.has_read(data):
-            return data
-        elif hasattr(data, "__iter__"):
-            result: list[tuple[bytes, bytes]] = []
-            for k, vs in to_key_val_list(data):
-                if isinstance(vs, basestring) or not hasattr(vs, "__iter__"):
-                    vs = [vs]
-                for v in vs:
-                    if v is not None:
-                        result.append(
-                            (
-                                k.encode("utf-8") if isinstance(k, str) else k,
-                                v.encode("utf-8") if isinstance(v, str) else v,
-                            )
-                        )
-            return urlencode(result, doseq=True)
-        else:
-            return data  # type: ignore[return-value]  # unreachable for valid _t.DataType
+        pairs = [
+            (_utf8(key), _utf8(value))
+            for key, values in to_key_val_list(data)
+            for value in _as_values(values)
+            if value is not None
+        ]
+        return urlencode(pairs, doseq=True)
 
     @staticmethod
     def _encode_files(
         files: _t.FilesType, data: _t.RawDataType | None
     ) -> tuple[bytes, str]:
-        """Build the body for a multipart/form-data request.
+        """Build a multipart/form-data body and its content type.
 
-        Will successfully encode files when passed as a dict or a list of
-        tuples. Order is retained if data is a list of tuples but arbitrary
-        if parameters are supplied as a dict.
-        The tuples may be 2-tuples (filename, fileobj), 3-tuples (filename, fileobj, contentype)
-        or 4-tuples (filename, fileobj, contentype, custom_headers).
+        A file is a file object or content, or a tuple of 2 to 4 items:
+        (filename, fileobj, content_type, custom_headers).
         """
         if not files:
             raise ValueError("Files must be provided.")
-        elif isinstance(data, basestring):
+        if isinstance(data, basestring):
             raise ValueError("Data must not be a string.")
 
-        new_fields: list[RequestField | tuple[str, bytes]] = []
         fields = to_key_val_list(data or {})
         files = to_key_val_list(files or {})
+        parts: list[RequestField | tuple[str, bytes]] = []
 
-        for field, val in fields:
-            if isinstance(val, basestring) or not hasattr(val, "__iter__"):
-                val = [val]
-            for v in val:
-                if v is not None:
-                    # Don't call str() on bytestrings: in Py3 it all goes wrong.
-                    if not isinstance(v, bytes):
-                        v = str(v)
+        for name, values in fields:
+            for value in _as_values(values):
+                if value is not None:
+                    if not isinstance(value, bytes):
+                        value = str(value).encode("utf-8")
+                    if isinstance(name, bytes):
+                        name = name.decode("utf-8")
+                    parts.append((name, value))
 
-                    new_fields.append(
-                        (
-                            field.decode("utf-8")
-                            if isinstance(field, bytes)
-                            else field,
-                            v.encode("utf-8") if isinstance(v, str) else v,
-                        )
-                    )
+        for name, spec in files:
+            if not isinstance(spec, (tuple, list)):
+                spec = (guess_filename(spec) or name, spec)
+            if len(spec) == 2:
+                spec = (*spec, None, None)
+            elif len(spec) == 3:
+                spec = (*spec, None)
+            filename, content, content_type, headers = spec
 
-        for k, v in files:
-            # support for explicit filename
-            ft = None
-            fh = None
-            if isinstance(v, (tuple, list)):
-                if len(v) == 2:
-                    fn, fp = v
-                elif len(v) == 3:
-                    fn, fp, ft = v
-                else:
-                    fn, fp, ft, fh = v
-            else:
-                fn = guess_filename(v) or k
-                fp = v
-
-            if isinstance(fp, (str, bytes, bytearray)):
-                fdata = fp
-            elif _t.has_read(fp):
-                fdata = fp.read()
-            elif fp is None:  # defensive check for untyped callers
+            if content is None:
                 continue
-            else:
-                fdata = fp
+            if not isinstance(content, (str, bytes, bytearray)) and _t.has_read(content):
+                content = content.read()
 
-            rf = RequestField(name=k, data=fdata, filename=fn, headers=fh)
-            rf.make_multipart(content_type=ft)
-            new_fields.append(rf)
+            field = RequestField(
+                name=name, data=content, filename=filename, headers=headers
+            )
+            field.make_multipart(content_type=content_type)
+            parts.append(field)
 
-        body, content_type = encode_multipart_formdata(new_fields)
-
-        return body, content_type
+        return encode_multipart_formdata(parts)
 
 
 class RequestHooksMixin:
@@ -257,56 +199,26 @@ class RequestHooksMixin:
     def register_hook(
         self, event: str, hook: Iterable[_t.HookType] | _t.HookType
     ) -> None:
-        """Properly register a hook."""
-
         if event not in self.hooks:
             raise ValueError(f'Unsupported event specified, with event name "{event}"')
 
-        if isinstance(hook, Callable):
+        if callable(hook):
             self.hooks[event].append(hook)
         elif hasattr(hook, "__iter__"):
-            self.hooks[event].extend(
-                h for h in hook if isinstance(h, Callable)
-            )  # defensive runtime filter
+            self.hooks[event].extend(h for h in hook if callable(h))
 
     def deregister_hook(self, event: str, hook: _t.HookType) -> bool:
-        """Deregister a previously registered hook.
-        Returns True if the hook existed, False if not.
-        """
-
+        """Remove a registered hook; False when it was not registered."""
         try:
             self.hooks[event].remove(hook)
-            return True
         except ValueError:
             return False
+        return True
 
 
 class Request(RequestHooksMixin):
-    """A user-created :class:`Request <Request>` object.
-
-    Used to prepare a :class:`PreparedRequest <PreparedRequest>`, which is sent to the server.
-
-    :param method: HTTP method to use.
-    :param url: URL to send.
-    :param headers: dictionary of headers to send.
-    :param files: dictionary of {filename: fileobject} files to multipart upload.
-    :param data: the body to attach to the request. If a dictionary or
-        list of tuples ``[(key, value)]`` is provided, form-encoding will
-        take place.
-    :param json: json for the body to attach to the request (if files or data is not specified).
-    :param params: URL parameters to append to the URL. If a dictionary or
-        list of tuples ``[(key, value)]`` is provided, form-encoding will
-        take place.
-    :param auth: Auth handler or (user, pass) tuple.
-    :param cookies: dictionary or CookieJar of cookies to attach to this request.
-    :param hooks: dictionary of callback hooks, for internal usage.
-
-    Usage::
-
-      >>> import requests
-      >>> req = requests.Request('GET', 'https://httpbin.org/get')
-      >>> req.prepare()
-      <PreparedRequest [GET]>
+    """What a user asks to send; ``prepare()`` or ``Session.prepare_request``
+    turns it into a PreparedRequest.
     """
 
     hooks: dict[str, list[_t.HookType]]
@@ -333,24 +245,17 @@ class Request(RequestHooksMixin):
         hooks: _t.HooksInputType | None = None,
         json: _t.JsonType = None,
     ) -> None:
-        # Default empty dicts for dict params.
-        data = [] if data is None else data
-        files = [] if files is None else files
-        headers = {} if headers is None else headers
-        params = {} if params is None else params
-        hooks = {} if hooks is None else hooks
-
         self.hooks = default_hooks()
-        for k, v in list(hooks.items()):
-            self.register_hook(event=k, hook=v)
+        for event, hook in list(({} if hooks is None else hooks).items()):
+            self.register_hook(event=event, hook=hook)
 
         self.method = method
         self.url = url
-        self.headers = headers
-        self.files = files
-        self.data = data
+        self.headers = {} if headers is None else headers
+        self.files = [] if files is None else files
+        self.data = [] if data is None else data
         self.json = json
-        self.params = params
+        self.params = {} if params is None else params
         self.auth = auth
         self.cookies = cookies
 
@@ -358,67 +263,45 @@ class Request(RequestHooksMixin):
         return f"<Request [{self.method}]>"
 
     def prepare(self) -> PreparedRequest:
-        """Constructs a :class:`PreparedRequest <PreparedRequest>` for transmission and returns it."""
         p = PreparedRequest()
         p.prepare(
-            method=self.method,
-            url=self.url,
-            headers=self.headers,
-            files=self.files,
-            data=self.data,
-            json=self.json,
-            params=self.params,
-            auth=self.auth,
-            cookies=self.cookies,
-            hooks=self.hooks,
+            self.method,
+            self.url,
+            self.headers,
+            self.files,
+            self.data,
+            self.params,
+            self.auth,
+            self.cookies,
+            self.hooks,
+            self.json,
         )
         return p
 
 
 class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
-    """The fully mutable :class:`PreparedRequest <PreparedRequest>` object,
-    containing the exact bytes that will be sent to the server.
-
-    Instances are generated from a :class:`Request <Request>` object, and
-    should not be instantiated manually; doing so may produce undesirable
-    effects.
-
-    Usage::
-
-      >>> import requests
-      >>> req = requests.Request('GET', 'https://httpbin.org/get')
-      >>> r = req.prepare()
-      >>> r
-      <PreparedRequest [GET]>
-
-      >>> s = requests.Session()
-      >>> s.send(r)
-      <Response [200]>
+    """The request as it goes to the server; every attribute may be changed.
+    Made from a Request rather than by hand.
     """
 
     method: str | None
     url: str | None
     headers: CaseInsensitiveDict[str | bytes]
+    # the jar the Cookie header was made from, set by prepare_cookies
     _cookies: RequestsCookieJar | CookieJar | None
     body: _t.BodyType
     hooks: dict[str, list[_t.HookType]]
+    # Where a readable body stood when it was prepared; an object() when
+    # tell() failed, which rewind_body refuses.
     _body_position: int | object | None
 
     def __init__(self) -> None:
-        #: HTTP verb to send to the server.
         self.method = None
-        #: HTTP URL to send the request to.
         self.url = None
-        #: dictionary of HTTP headers.
         self.headers = None  # type: ignore[assignment]
-        # The `CookieJar` used to create the Cookie header will be stored here
-        # after prepare_cookies is called
         self._cookies = None
-        #: request body to send to the server.
         self.body = None
-        #: dictionary of callback hooks, for internal usage.
         self.hooks = default_hooks()
-        #: integer denoting starting position of a readable file-like body.
         self._body_position = None
 
     def prepare(
@@ -434,20 +317,14 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
         hooks: _t.HooksInputType | None = None,
         json: _t.JsonType = None,
     ) -> None:
-        """Prepares the entire request with the given parameters."""
-
-        url = cast("_t.UriType", url)
         self.prepare_method(method)
         self.prepare_url(url, params)
         self.prepare_headers(headers)
         self.prepare_cookies(cookies)
         self.prepare_body(data, files, json)
+        # Auth sees the complete request (OAuth signs it), and may itself
+        # register hooks, so the hooks come last.
         self.prepare_auth(auth, url)
-
-        # Note that prepare_auth must be last to enable authentication schemes
-        # such as OAuth to work on a fully prepared request.
-
-        # This MUST go after prepare_auth. Authenticators could add a hook
         self.prepare_hooks(hooks)
 
     def __repr__(self) -> str:
@@ -457,7 +334,7 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
         p = PreparedRequest()
         p.method = self.method
         p.url = self.url
-        p.headers = self.headers.copy() if self.headers is not None else None  # type: ignore[assignment]
+        p.headers = None if self.headers is None else self.headers.copy()
         p._cookies = _copy_cookie_jar(self._cookies)
         p.body = self.body
         p.hooks = self.hooks
@@ -465,48 +342,34 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
         return p
 
     def prepare_method(self, method: str | None) -> None:
-        """Prepares the given HTTP method."""
         self.method = method
-        if self.method is not None:
-            self.method = to_native_string(self.method.upper())
+        if method is not None:
+            self.method = to_native_string(method.upper())
 
     @staticmethod
     def _get_idna_encoded_host(host: str) -> str:
         import idna
 
         try:
-            host = idna.encode(host, uts46=True).decode("utf-8")
+            return idna.encode(host, uts46=True).decode("utf-8")
         except idna.IDNAError:
             raise UnicodeError
-        return host
 
     def prepare_url(
         self,
         url: _t.UriType,
         params: _t.ParamsType,
     ) -> None:
-        """Prepares the given HTTP URL."""
-        #: Accept objects that have string representations.
-        #: We're unable to blindly call unicode/str functions
-        #: as this will include the bytestring indicator (b'')
-        #: on python 3.x.
-        #: https://github.com/psf/requests/pull/2238
-        if isinstance(url, bytes):
-            url = url.decode("utf8")
-        else:
-            url = str(url)
-
-        # Remove leading whitespaces from url
+        # str() on bytes would keep the b'' around the URL.
+        url = url.decode("utf8") if isinstance(url, bytes) else str(url)
         url = url.lstrip()
 
-        # Don't do any URL preparation for non-HTTP schemes like `mailto`,
-        # `data` etc to work around exceptions from `url_parse`, which
-        # handles RFC 3986 only.
+        # Schemes other than http(s), such as mailto and data, pass untouched:
+        # parse_url only knows RFC 3986.
         if ":" in url and not url.lower().startswith("http"):
             self.url = url
             return
 
-        # Support for unicode domain names and paths.
         try:
             scheme, auth, host, port, path, query, fragment = parse_url(url)
         except LocationParseError as e:
@@ -517,14 +380,11 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
                 f"Invalid URL {url!r}: No scheme supplied. "
                 f"Perhaps you meant https://{url}?"
             )
-
         if not host:
             raise InvalidURL(f"Invalid URL {url!r}: No host supplied")
 
-        # In general, we want to try IDNA encoding the hostname if the string contains
-        # non-ASCII characters. This allows users to automatically get the correct IDNA
-        # behaviour. For strings containing only ASCII characters, we need to also verify
-        # it doesn't start with a wildcard (*), before allowing the unencoded hostname.
+        # A host with non-ASCII characters is IDNA-encoded; an ASCII one must
+        # not start with a wildcard or a dot.
         if not unicode_is_ascii(host):
             try:
                 host = self._get_idna_encoded_host(host)
@@ -533,74 +393,48 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
         elif host.startswith(("*", ".")):
             raise InvalidURL("URL has an invalid label.")
 
-        # Carefully reconstruct the network location
-        netloc = auth or ""
-        if netloc:
-            netloc += "@"
-        netloc += host
+        netloc = f"{auth}@{host}" if auth else host
         if port:
             netloc += f":{port}"
 
-        # Bare domains aren't valid URLs.
-        if not path:
-            path = "/"
-
         if isinstance(params, (str, bytes)):
             params = to_native_string(params)
+        encoded = "" if params is None else self._encode_params(params)
+        if encoded:
+            query = f"{query}&{encoded}" if query else encoded
 
-        if params is not None:
-            enc_params = self._encode_params(params)
-        else:
-            enc_params = ""
-
-        if enc_params:
-            if query:
-                query = f"{query}&{enc_params}"
-            else:
-                query = enc_params
-
-        url = requote_uri(urlunparse((scheme, netloc, path, "", query, fragment)))
-        self.url = url
+        self.url = requote_uri(
+            urlunparse((scheme, netloc, path or "/", "", query, fragment))
+        )
 
     def prepare_headers(self, headers: Mapping[str, str | bytes] | None) -> None:
-        """Prepares the given HTTP headers."""
-
         self.headers = CaseInsensitiveDict()
         if headers:
             for header in headers.items():
-                # Raise exception on invalid header value.
                 check_header_validity(header)
-                name, value = header
-                self.headers[to_native_string(name)] = value
+                self.headers[to_native_string(header[0])] = header[1]
 
     def prepare_body(
         self, data: _t.DataType, files: _t.FilesType, json: _t.JsonType = None
     ) -> None:
-        """Prepares the given HTTP body data."""
-
-        # Check if file, fo, generator, iterator.
-        # If not, run through normal process.
-
-        # Nottin' on you.
         body = None
         content_type = None
 
         if not data and json is not None:
-            # urllib3 requires a bytes-like body. Python 2's json.dumps
-            # provides this natively, but Python 3 gives a Unicode string.
             content_type = "application/json"
-
             try:
                 body = complexjson.dumps(json, allow_nan=False)
             except ValueError as ve:
                 raise InvalidJSONError(ve, request=self)
-
             if not isinstance(body, bytes):
                 body = body.encode("utf-8")
 
-        # data that proxies attributes to underlying objects needs hasattr
-        is_iterable = isinstance(data, Iterable) or hasattr(data, "__iter__")
-        if is_iterable and not isinstance(data, (str, bytes, list, tuple, Mapping)):
+        # hasattr: objects that proxy the attributes of what they wrap
+        is_stream = (
+            isinstance(data, Iterable) or hasattr(data, "__iter__")
+        ) and not isinstance(data, (str, bytes, list, tuple, Mapping))
+
+        if is_stream:
             try:
                 length = super_len(data)
             except (TypeError, AttributeError, UnsupportedOperation):
@@ -609,14 +443,10 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
             body = data
 
             if getattr(body, "tell", None) is not None:
-                # Record the current file position before reading.
-                # This will allow us to rewind a file in the event
-                # of a redirect.
+                # for rewinding the body on a redirect
                 try:
-                    self._body_position = body.tell()  # type: ignore[union-attr]  # guarded by getattr check
+                    self._body_position = body.tell()
                 except OSError:
-                    # This differentiates from None, allowing us to catch
-                    # a failed `tell()` later when trying to rewind the body
                     self._body_position = object()
 
             if files:
@@ -629,42 +459,34 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
             else:
                 self.headers["Transfer-Encoding"] = "chunked"
         else:
-            # After is_stream filtering, remaining data is raw (not streamed)
-            raw_data = cast("_t.RawDataType | None", data)
-
-            # Multi-part file uploads.
             if files:
-                (body, content_type) = self._encode_files(files, raw_data)
-            else:
-                if raw_data:
-                    body = self._encode_params(raw_data)
-                    if isinstance(data, basestring) or _t.has_read(data):
-                        content_type = None
-                    else:
-                        content_type = "application/x-www-form-urlencoded"
+                body, content_type = self._encode_files(files, data)
+            elif data:
+                body = self._encode_params(data)
+                if isinstance(data, basestring) or _t.has_read(data):
+                    content_type = None
+                else:
+                    content_type = "application/x-www-form-urlencoded"
 
             self.prepare_content_length(body)
 
-            # Add content-type if it wasn't explicitly provided.
-            if content_type and ("content-type" not in self.headers):
+            # A content type the caller set stays.
+            if content_type and "content-type" not in self.headers:
                 self.headers["Content-Type"] = content_type
 
-        self.body = body  # type: ignore[assignment]  # body transforms from DataType to BodyType
+        self.body = body
 
     def prepare_content_length(self, body: _t.BodyType) -> None:
-        """Prepare Content-Length header based on request method and body"""
         if body is not None:
             length = super_len(body)
             if length:
-                # If length exists, set it. Otherwise, we fallback
-                # to Transfer-Encoding: chunked.
+                # Without a length the body goes out chunked.
                 self.headers["Content-Length"] = builtin_str(length)
         elif (
             self.method not in ("GET", "HEAD")
             and self.headers.get("Content-Length") is None
         ):
-            # Set Content-Length to 0 for methods that can have a body
-            # but don't provide one. (i.e. not GET or HEAD)
+            # a method that may have a body, sent without one
             self.headers["Content-Length"] = "0"
 
     def prepare_auth(
@@ -672,79 +494,58 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
         auth: _t.AuthType,
         url: _t.UriType = "",
     ) -> None:
-        """Prepares the given HTTP auth data."""
-
-        # If no Auth is explicitly provided, extract it from the URL first.
         if auth is None:
-            url_auth = get_auth_from_url(cast(str, self.url))
+            url_auth = get_auth_from_url(self.url)
             auth = url_auth if any(url_auth) else None
 
         if auth:
-            if isinstance(auth, tuple) and len(auth) == 2:  # type: ignore[arg-type]  # pyright widens tuple from Callable in AuthType
-                # special-case basic HTTP auth
-                auth_handler = HTTPBasicAuth(*auth)  # type: ignore[arg-type]  # pyright widens tuple from Callable in AuthType
-            else:
-                # TODO: can be fixed by flipping the conditionals
-                auth_handler = cast("Callable[..., PreparedRequest]", auth)
+            if isinstance(auth, tuple) and len(auth) == 2:
+                auth = HTTPBasicAuth(*auth)
 
-            # Allow auth to make its changes.
-            r = auth_handler(self)
-
-            # Update self to reflect the auth changes.
-            self.__dict__.update(r.__dict__)
-
-            # Recompute Content-Length
+            # The handler may return another request: take over its state.
+            self.__dict__.update(auth(self).__dict__)
             self.prepare_content_length(self.body)
 
     def prepare_cookies(
         self, cookies: RequestsCookieJar | CookieJar | dict[str, str] | None
     ) -> None:
-        """Prepares the given HTTP cookie data.
+        """Set the Cookie header from the given cookies.
 
-        This function eventually generates a ``Cookie`` header from the
-        given cookies using cookielib. Due to cookielib's design, the header
-        will not be regenerated if it already exists, meaning this function
-        can only be called once for the life of the
-        :class:`PreparedRequest <PreparedRequest>` object. Any subsequent calls
-        to ``prepare_cookies`` will have no actual effect, unless the "Cookie"
-        header is removed beforehand.
+        cookielib does not replace a Cookie header that is there, so a second
+        call changes nothing unless the header is removed first.
         """
         if isinstance(cookies, cookielib.CookieJar):
             self._cookies = cookies
         else:
             self._cookies = cookiejar_from_dict(cookies)
 
-        cookies_jar = cast("CookieJar", self._cookies)
-        cookie_header = get_cookie_header(cookies_jar, self)
+        cookie_header = get_cookie_header(self._cookies, self)
         if cookie_header is not None:
             self.headers["Cookie"] = cookie_header
 
     def prepare_hooks(self, hooks: _t.HooksInputType | None) -> None:
-        """Prepares the given hooks."""
-        # hooks can be passed as None to the prepare method and to this
-        # method. To prevent iterating over None, simply use an empty list
-        # if hooks is False-y
         hooks = hooks or {}
         for event in hooks:
             self.register_hook(event, hooks[event])
 
 
 class Response:
-    """The :class:`Response <Response>` object, which contains a
-    server's response to an HTTP request.
-    """
-
     _content: bytes | Literal[False] | None
     _content_consumed: bool
     _next: PreparedRequest | None
     status_code: int
     headers: CaseInsensitiveDict[str]
+    # the urllib3 response; reading it needs stream=True on the request
     raw: Any
     url: str
+    # what ``text`` decodes with; None lets it guess
     encoding: str | None
+    # the redirect responses that led here, oldest first
     history: list[Response]
     reason: str
     cookies: RequestsCookieJar
+    # From sending the request to the end of the headers; reading the content
+    # is not in it.
     elapsed: datetime.timedelta
     request: PreparedRequest
     connection: HTTPAdapter
@@ -766,47 +567,15 @@ class Response:
         self._content = False
         self._content_consumed = False
         self._next = None
-
-        #: Integer Code of responded HTTP Status, e.g. 404 or 200.
         self.status_code = None  # type: ignore[assignment]
-
-        #: Case-insensitive Dictionary of Response Headers.
-        #: For example, ``headers['content-encoding']`` will return the
-        #: value of a ``'Content-Encoding'`` response header.
         self.headers = CaseInsensitiveDict()
-
-        #: File-like object representation of response (for advanced usage).
-        #: Use of ``raw`` requires that ``stream=True`` be set on the request.
-        #: This requirement does not apply for use internally to Requests.
         self.raw = None
-
-        #: Final URL location of Response.
         self.url = None  # type: ignore[assignment]
-
-        #: Encoding to decode with when accessing r.text.
         self.encoding = None
-
-        #: A list of :class:`Response <Response>` objects from
-        #: the history of the Request. Any redirect responses will end
-        #: up here. The list is sorted from the oldest to the most recent request.
         self.history = []
-
-        #: Textual reason of responded HTTP Status, e.g. "Not Found" or "OK".
         self.reason = None  # type: ignore[assignment]
-
-        #: A CookieJar of Cookies the server sent back.
         self.cookies = cookiejar_from_dict({})
-
-        #: The amount of time elapsed between sending the request
-        #: and the arrival of the response (as a timedelta).
-        #: This property specifically measures the time taken between sending
-        #: the first byte of the request and finishing parsing the headers. It
-        #: is therefore unaffected by consuming the response content or the
-        #: value of the ``stream`` keyword argument.
         self.elapsed = datetime.timedelta(0)
-
-        #: The :class:`PreparedRequest <PreparedRequest>` object to which this
-        #: is a response.
         self.request = None  # type: ignore[assignment]
 
     def __enter__(self) -> Self:
@@ -816,57 +585,32 @@ class Response:
         self.close()
 
     def __getstate__(self) -> dict[str, Any]:
-        # Consume everything; accessing the content attribute makes
-        # sure the content has been fully read.
+        # The content is read first: the raw response is not pickled.
         if not self._content_consumed:
             self.content
-
         return {attr: getattr(self, attr, None) for attr in self.__attrs__}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         for name, value in state.items():
             setattr(self, name, value)
-
-        # pickled objects do not have .raw
-        setattr(self, "_content_consumed", True)
-        setattr(self, "raw", None)
+        self._content_consumed = True
+        self.raw = None
 
     def __repr__(self) -> str:
         return f"<Response [{self.status_code}]>"
 
     def __bool__(self) -> bool:
-        """Returns True if :attr:`status_code` is less than 400.
-
-        This attribute checks if the status code of the response is between
-        400 and 600 to see if there was a client error or a server error. If
-        the status code, is between 200 and 400, this will return True. This
-        is **not** a check to see if the response code is ``200 OK``.
-        """
         return self.ok
 
     def __nonzero__(self) -> bool:
-        """Returns True if :attr:`status_code` is less than 400.
-
-        This attribute checks if the status code of the response is between
-        400 and 600 to see if there was a client error or a server error. If
-        the status code, is between 200 and 400, this will return True. This
-        is **not** a check to see if the response code is ``200 OK``.
-        """
         return self.ok
 
     def __iter__(self) -> Iterator[bytes]:
-        """Allows you to use a response as an iterator."""
         return self.iter_content(128)
 
     @property
     def ok(self) -> bool:
-        """Returns True if :attr:`status_code` is less than 400, False if not.
-
-        This attribute checks if the status code of the response is between
-        400 and 600 to see if there was a client error or a server error. If
-        the status code is between 200 and 400, this will return True. This
-        is **not** a check to see if the response code is ``200 OK``.
-        """
+        """False for a 4xx or 5xx status: not a test for 200."""
         try:
             self.raise_for_status()
         except HTTPError:
@@ -875,14 +619,10 @@ class Response:
 
     @property
     def is_redirect(self) -> bool:
-        """True if this Response is a well-formed HTTP redirect that could have
-        been processed automatically (by :meth:`Session.resolve_redirects`).
-        """
         return "location" in self.headers and self.status_code in REDIRECT_STATI
 
     @property
     def is_permanent_redirect(self) -> bool:
-        """True if this Response one of the permanent versions of redirect."""
         return "location" in self.headers and self.status_code in (
             codes.moved_permanently,
             codes.permanent_redirect,
@@ -890,18 +630,14 @@ class Response:
 
     @property
     def next(self) -> PreparedRequest | None:
-        """Returns a PreparedRequest for the next request in a redirect chain, if there is one."""
+        """The request a redirect that was not followed leads to, if any."""
         return self._next
 
     @property
     def apparent_encoding(self) -> str | None:
-        """The apparent encoding, provided by the charset_normalizer or chardet libraries."""
-        if chardet is not None:
-            return chardet.detect(self.content)["encoding"]
-        else:
-            # If no character detection library is available, we'll fall back
-            # to a standard Python utf-8 str.
+        if chardet is None:
             return "utf-8"
+        return chardet.detect(self.content)["encoding"]
 
     @overload
     def iter_content(
@@ -914,26 +650,16 @@ class Response:
     def iter_content(
         self, chunk_size: int | None = 1, decode_unicode: bool = False
     ) -> Iterator[str | bytes]:
-        """Iterates over the response data.  When stream=True is set on the
-        request, this avoids reading the content at once into memory for
-        large responses.  The chunk size is the number of bytes it should
-        read into memory.  This is not necessarily the length of each item
-        returned as decoding can take place.
+        """Iterate over the content in chunks of ``chunk_size`` bytes read;
+        decoding can make an item longer or shorter.
 
-        chunk_size must be of type int or None. A value of None will
-        function differently depending on the value of `stream`.
-        stream=True will read data as it arrives in whatever size the
-        chunks are received. If stream=False, data is returned as
-        a single chunk.
-
-        If decode_unicode is True, content will be decoded using encoding
-        information from the response. If no encoding information is available,
-        bytes will be returned. This can be bypassed by manually setting
-        `encoding` on the response.
+        With chunk_size None a streamed response yields the data as it
+        arrives, and a response that was read yields one chunk. With
+        decode_unicode the chunks are decoded with the encoding of the
+        response, and stay bytes when it has none.
         """
 
         def generate() -> Generator[bytes, None, None]:
-            # Special case for urllib3.
             if hasattr(self.raw, "stream"):
                 try:
                     yield from self.raw.stream(chunk_size, decode_content=True)
@@ -946,34 +672,25 @@ class Response:
                 except SSLError as e:
                     raise RequestsSSLError(e)
             else:
-                # Standard file-like object.
-                while True:
-                    chunk = self.raw.read(chunk_size)
-                    if not chunk:
-                        break
+                # a plain file-like object
+                while chunk := self.raw.read(chunk_size):
                     yield chunk
 
             self._content_consumed = True
 
         if self._content_consumed and isinstance(self._content, bool):
             raise StreamConsumedError()
-        elif chunk_size is not None and not isinstance(
-            chunk_size, int
-        ):  # runtime guard for untyped callers
+        if chunk_size is not None and not isinstance(chunk_size, int):
             raise TypeError(
                 f"chunk_size must be an int, it is instead a {type(chunk_size)}."
             )
 
         if self._content_consumed:
-            # simulate reading small chunks of the content
-            content = cast(bytes, self._content)
-            chunks = iter_slices(content, chunk_size)
+            chunks = iter_slices(self._content, chunk_size)
         else:
             chunks = generate()
-
         if decode_unicode:
             chunks = stream_decode_response_unicode(chunks, self)
-
         return chunks
 
     @overload
@@ -997,30 +714,18 @@ class Response:
         decode_unicode: bool = False,
         delimiter: str | bytes | None = None,
     ) -> Iterator[str | bytes]:
-        """Iterates over the response data, one line at a time.  When
-        stream=True is set on the request, this avoids reading the
-        content at once into memory for large responses.
-
-        The decode_unicode param works the same as in `iter_content`, with the
-        same caveats.
-
-        .. note:: This method is not reentrant safe.
-        """
-
+        """Iterate over the content one line at a time. Not reentrant safe."""
         pending: str | bytes | None = None
 
         for chunk in self.iter_content(
             chunk_size=chunk_size, decode_unicode=decode_unicode
         ):
             if pending is not None:
-                # TODO: remove cast after iter_lines rewrite
-                chunk = cast("str | bytes", pending + chunk)
+                chunk = pending + chunk
 
-            if delimiter:
-                lines = chunk.split(delimiter)  # type: ignore[arg-type]
-            else:
-                lines = chunk.splitlines()
+            lines = chunk.split(delimiter) if delimiter else chunk.splitlines()
 
+            # A last line the chunk did not end waits for the next chunk.
             if lines and lines[-1] and chunk and lines[-1][-1] == chunk[-1]:
                 pending = lines.pop()
             else:
@@ -1033,10 +738,7 @@ class Response:
 
     @property
     def content(self) -> bytes:
-        """Content of the response, in bytes."""
-
         if self._content is False:
-            # Read the contents.
             if self._content_consumed:
                 raise RuntimeError("The content for this response was already consumed")
 
@@ -1046,72 +748,39 @@ class Response:
                 self._content = b"".join(self.iter_content(CONTENT_CHUNK_SIZE)) or b""
 
         self._content_consumed = True
-        # don't need to release the connection; that's been handled by urllib3
-        # since we exhausted the data.
         return self._content  # type: ignore[return-value]
 
     @property
     def text(self) -> str:
-        """Content of the response, in unicode.
-
-        If Response.encoding is None, encoding will be guessed using
-        ``charset_normalizer`` or ``chardet``.
-
-        The encoding of the response content is determined based solely on HTTP
-        headers, following RFC 2616 to the letter. If you can take advantage of
-        non-HTTP knowledge to make a better guess at the encoding, you should
-        set ``r.encoding`` appropriately before accessing this property.
+        """The content decoded with ``encoding``, which comes from the HTTP
+        headers alone, or else with a guess of charset_normalizer or chardet.
         """
-
-        # Try charset from content-type
-        content = None
-        encoding = self.encoding
-
         if not self.content:
             return ""
 
-        # Fallback to auto-detected encoding.
-        if self.encoding is None:
+        encoding = self.encoding
+        if encoding is None:
             encoding = self.apparent_encoding
 
-        # Decode unicode from given encoding.
         try:
-            content = str(self.content, encoding or "utf-8", errors="replace")
+            return str(self.content, encoding or "utf-8", errors="replace")
         except (LookupError, TypeError):
-            # A LookupError is raised if the encoding was not found which could
-            # indicate a misspelling or similar mistake.
-            #
-            # A TypeError can be raised if encoding is None
-            #
-            # So we try blindly encoding.
-            content = str(self.content, errors="replace")
-
-        return content
+            # an unknown encoding name, or one that is no string
+            return str(self.content, errors="replace")
 
     def json(self, **kwargs: Any) -> Any:
-        r"""Decodes the JSON response body (if any) as a Python object.
+        r"""Decode the content as JSON; \*\*kwargs go to ``json.loads``.
 
-        This may return a dictionary, list, etc. depending on what is in the response.
-
-        :param \*\*kwargs: Optional arguments that ``json.loads`` takes.
-        :raises requests.exceptions.JSONDecodeError: If the response body does not
-            contain valid json.
+        :raises requests.exceptions.JSONDecodeError: the content is no valid JSON.
         """
-
         if not self.encoding and self.content and len(self.content) > 3:
-            # No encoding set. JSON RFC 4627 section 3 states we should expect
-            # UTF-8, -16 or -32. Detect which one to use; If the detection or
-            # decoding fails, fall back to `self.text` (using charset_normalizer to make
-            # a best guess).
+            # RFC 4627: UTF-8, -16 or -32. A wrong detection falls through to
+            # the guess that ``text`` makes.
             encoding = guess_json_utf(self.content)
             if encoding is not None:
                 try:
                     return complexjson.loads(self.content.decode(encoding), **kwargs)
                 except UnicodeDecodeError:
-                    # Wrong UTF codec detected; usually because it's not UTF-8
-                    # but some other 8-bit codec.  This is an RFC violation,
-                    # and the server didn't bother to tell us what codec *was*
-                    # used.
                     pass
                 except JSONDecodeError as e:
                     raise RequestsJSONDecodeError(e.msg, e.doc, e.pos)
@@ -1119,63 +788,42 @@ class Response:
         try:
             return complexjson.loads(self.text, **kwargs)
         except JSONDecodeError as e:
-            # Catch JSON-related errors and raise as requests.JSONDecodeError
-            # This aliases json.JSONDecodeError and simplejson.JSONDecodeError
             raise RequestsJSONDecodeError(e.msg, e.doc, e.pos)
 
     @property
     def links(self) -> dict[str, dict[str, str]]:
-        """Returns the parsed header links of the response, if any."""
-
+        """The links of the Link header, by their ``rel`` or else their ``url``."""
+        resolved: dict[str, dict[str, str]] = {}
         header = self.headers.get("link")
-
-        resolved_links: dict[str, dict[str, str]] = {}
-
         if header:
-            links = parse_header_links(header)
-
-            for link in links:
+            for link in parse_header_links(header):
                 key = link.get("rel") or link.get("url")
                 if key is not None:
-                    resolved_links[key] = link
-
-        return resolved_links
+                    resolved[key] = link
+        return resolved
 
     def raise_for_status(self) -> None:
-        """Raises :class:`HTTPError`, if one occurred."""
-
-        http_error_msg = ""
-        if isinstance(self.reason, bytes):
-            # We attempt to decode utf-8 first because some servers
-            # choose to localize their reason strings. If the string
-            # isn't utf-8, we fall back to iso-8859-1 for all other
-            # encodings. (See PR #3538)
+        reason = self.reason
+        if isinstance(reason, bytes):
+            # Some servers localize the reason: utf-8 first, then iso-8859-1.
             try:
-                reason = self.reason.decode("utf-8")
+                reason = reason.decode("utf-8")
             except UnicodeDecodeError:
-                reason = self.reason.decode("iso-8859-1")
-        else:
-            reason = self.reason
+                reason = reason.decode("iso-8859-1")
 
         if 400 <= self.status_code < 500:
-            http_error_msg = (
-                f"{self.status_code} Client Error: {reason} for url: {self.url}"
-            )
-
+            kind = "Client"
         elif 500 <= self.status_code < 600:
-            http_error_msg = (
-                f"{self.status_code} Server Error: {reason} for url: {self.url}"
-            )
-
-        if http_error_msg:
-            raise HTTPError(http_error_msg, response=self)
+            kind = "Server"
+        else:
+            return
+        raise HTTPError(
+            f"{self.status_code} {kind} Error: {reason} for url: {self.url}",
+            response=self,
+        )
 
     def close(self) -> None:
-        """Releases the connection back to the pool. Once this method has been
-        called the underlying ``raw`` object must not be accessed again.
-
-        *Note: Should not normally need to be called explicitly.*
-        """
+        """Release the connection to the pool; ``raw`` must not be used afterwards."""
         if not self._content_consumed:
             self.raw.close()
 

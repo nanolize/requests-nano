@@ -1,12 +1,4 @@
-"""
-requests._types
-~~~~~~~~~~~~~~~
-
-This module contains type aliases used internally by the Requests library.
-These types are not part of the public API and must not be relied upon
-by external code.
-"""
-
+# Internal type aliases; not public API.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
@@ -30,7 +22,7 @@ class SupportsRead(Protocol[_T_co]):
 
 
 def has_read(obj: Any) -> TypeIs[SupportsRead[str | bytes]]:
-    """Check if obj supports read, including __getattr__ based proxies."""
+    # hasattr also accepts proxies that answer only through __getattr__
     return isinstance(obj, SupportsRead) or hasattr(obj, "read")
 
 
@@ -39,27 +31,22 @@ class SupportsItems(Protocol[_KT_co, _VT_co]):
     def items(self) -> Iterable[tuple[_KT_co, _VT_co]]: ...
 
 
-# These are needed at runtime for default_hooks() return type
 HookType: TypeAlias = Callable[["Response"], Any]
 HooksInputType: TypeAlias = Mapping[str, Iterable[HookType] | HookType]
 
 
 def is_prepared(request: PreparedRequest) -> TypeIs[_ValidatedRequest]:
-    """Verify a PreparedRequest has been fully prepared."""
+    # Narrows for type checkers only; always true at runtime.
     if TYPE_CHECKING:
         return request.url is not None and request.method is not None
-    # noop at runtime to avoid AssertionError
     return True
 
 
 if TYPE_CHECKING:
     from http.cookiejar import CookieJar
-    from typing import TypeAlias, TypedDict
+    from typing import TypedDict
 
-    from typing_extensions import (
-        Buffer,  # TODO: move to collections.abc when Python >= 3.12
-        TypeIs,  # TODO: move to typing when Python >= 3.13
-    )
+    from typing_extensions import Buffer, TypeIs
 
     from .auth import AuthBase
     from .cookies import RequestsCookieJar
@@ -67,58 +54,39 @@ if TYPE_CHECKING:
     from .structures import CaseInsensitiveDict
 
     class _ValidatedRequest(PreparedRequest):
-        """Subtype asserting a PreparedRequest has been fully prepared before calling.
-
-        The override suppression is required because mutable attribute types are
-        invariant (Liskov), but we only narrow after preparation is complete. This
-        is the explicit contract for Requests but Python's typing doesn't have a
-        better way to represent the requirement.
-        """
-
         url: str  # type: ignore[reportIncompatibleVariableOverride]
         method: str  # type: ignore[reportIncompatibleVariableOverride]
 
-    # Type aliases for core API concepts (ordered by request() signature)
     UriType: TypeAlias = str | bytes
 
     _ParamsMappingKeyType: TypeAlias = str | bytes | int | float
     _ParamsMappingValueType: TypeAlias = (
-        str | bytes | int | float | Iterable[str | bytes | int | float] | None
+        _ParamsMappingKeyType | Iterable[_ParamsMappingKeyType] | None
     )
+    _ParamsPair: TypeAlias = tuple[_ParamsMappingKeyType, _ParamsMappingValueType]
     ParamsType: TypeAlias = (
         SupportsItems[_ParamsMappingKeyType, _ParamsMappingValueType]
-        | tuple[tuple[_ParamsMappingKeyType, _ParamsMappingValueType], ...]
-        | Iterable[tuple[_ParamsMappingKeyType, _ParamsMappingValueType]]
+        | tuple[_ParamsPair, ...]
+        | Iterable[_ParamsPair]
         | str
         | bytes
         | None
     )
 
     KVDataType: TypeAlias = Iterable[tuple[Any, Any]] | SupportsItems[Any, Any]
-
     RawDataType: TypeAlias = KVDataType | str | bytes
     StreamDataType: TypeAlias = SupportsRead[str | bytes]
     EncodableDataType: TypeAlias = RawDataType | StreamDataType
-
     DataType: TypeAlias = (
-        KVDataType
-        | Iterable[bytes | str]
-        | str
-        | bytes
-        | Buffer
-        | SupportsRead[str | bytes]
-        | None
+        KVDataType | Iterable[bytes | str] | str | bytes | Buffer | StreamDataType | None
     )
-
     BodyType: TypeAlias = (
         bytes | str | Iterable[bytes | str] | SupportsRead[bytes | str] | None
     )
 
     HeadersType: TypeAlias = Mapping[str, str | bytes] | None
-
     CookiesType: TypeAlias = RequestsCookieJar | Mapping[str, str]
 
-    # Building blocks for FilesType
     _FileName: TypeAlias = str | None
     _FileContent: TypeAlias = SupportsRead[str | bytes] | str | bytes
     _FileSpecBasic: TypeAlias = tuple[_FileName, _FileContent]
@@ -136,23 +104,14 @@ if TYPE_CHECKING:
     AuthType: TypeAlias = (
         tuple[str, str] | AuthBase | Callable[[PreparedRequest], PreparedRequest] | None
     )
-
     TimeoutType: TypeAlias = float | tuple[float | None, float | None] | None
     ProxiesType: TypeAlias = MutableMapping[str, str]
     HooksType: TypeAlias = dict[str, list[HookType]] | None
     VerifyType: TypeAlias = bool | str
     CertType: TypeAlias = str | tuple[str, str] | None
     JsonType: TypeAlias = (
-        None
-        | bool
-        | int
-        | float
-        | str
-        | Sequence["JsonType"]
-        | Mapping[str, "JsonType"]
+        None | bool | int | float | str | Sequence["JsonType"] | Mapping[str, "JsonType"]
     )
-
-    # TypedDicts for Unpack kwargs (PEP 692)
 
     class BaseRequestKwargs(TypedDict, total=False):
         headers: HeadersType
@@ -167,9 +126,8 @@ if TYPE_CHECKING:
         verify: VerifyType | None
         cert: CertType
 
+    # request(), options(), head(), delete()
     class RequestKwargs(BaseRequestKwargs, total=False):
-        """kwargs for request(), options(), head(), delete()."""
-
         params: ParamsType
         data: DataType
         json: JsonType
@@ -181,8 +139,7 @@ if TYPE_CHECKING:
     class PostKwargs(BaseRequestKwargs, total=False):
         params: ParamsType
 
+    # put(), patch()
     class DataKwargs(BaseRequestKwargs, total=False):
-        """kwargs for put(), patch()."""
-
         params: ParamsType
         json: JsonType
