@@ -25,7 +25,7 @@ A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`psf/requests`](h
 | **Kept Verbatim** | `7` carried files (`LICENSE`, `MANIFEST.in`, `NOTICE`, `README.md`, `pyproject.toml`, `requirements-dev.txt`, `src/requests/py.typed`) |
 | **Behavior Checks** | **101 / 101 passed** (`2,193` test cases; `68` designed test files + `13` scenario files with `373` cases; `92` nanolize test files under `tests/`) |
 | **Installation Checks** | **4 / 4 passed** (build, install, import) |
-| **Performance Criteria** | Not measured (`performance=off`) |
+| **Performance Criteria** | Not measured |
 | **Run Status** | `completed_with_gaps` (see [Section 4](#4-verification-scope--known-gaps)) |
 | **Rewrite cost and wall time** | `$121.69` · `1h 16min` (excludes queue time) |
 
@@ -52,7 +52,7 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
 |---|---|---|
 | **Frozen behavior checks** | **101 / 101 pass** | `2,193` test cases (`68` designed test files + `13` scenario files with `373` cases under `tests/nanolize_contracts/`, plus migrated/retained upstream tests) |
 | **Installation checks** | **4 / 4 pass** | Package builds, installs, and imports `requests` cleanly |
-| **Performance criteria** | Not measured | `performance=off` for the 2026-12-02 benchmark batch |
+| **Performance criteria** | Not measured | The rewrite checks did not measure speed. |
 
 ---
 
@@ -65,7 +65,7 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
   - `original_checks_not_verified`: Of `304` original tests across `8` checks, `62` were kept verbatim, `232` migrated, `5` excluded with reason, and `5` in `api` left acceptance at conversion due to internal `urllib3.poolmanager` coupling (`0` use only the public interface).
 - **Internal capabilities without direct check**: `3` internal capabilities (`docs-build`, `packaging`, `project-tooling`) were rewritten and marked exempt/retired (`18` verified + `5` partial + `3` exempt = `26`).
 - **Upstream baseline skips**: `14`–`15` upstream test cases were skipped by upstream itself on both trees.
-- **No performance checks**: Run executed with `performance=off`.
+- **Performance** — The verification suite did not measure performance.
 - **Advisory size target**: `59.89%` retained on unified source & config (`−40.1%`) vs 50% advisory target.
 
 ---
