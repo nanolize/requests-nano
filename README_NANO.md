@@ -27,8 +27,7 @@ A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`psf/requests`](h
 | **Installation Checks** | **4 / 4 passed** (build, install, import) |
 | **Performance Criteria** | Not measured (`performance=off`) |
 | **Run Status** | `completed_with_gaps` (see [Section 4](#4-verification-scope--known-gaps)) |
-| **Run Cost & Wall Time** | `$121.69` · `1h 16min` |
-| **Harness & Agent** | *nanolize* (`main@e79de5dd`, v0.8.0) · Claude Fable 5.2 (`effort=high`, `scope=all`, `unattended=on`, `pair=on`, `parallel=on`, `untested=rewrite`) · `2026-12-02` |
+| **Rewrite cost and wall time** | `$121.69` · `1h 16min` (excludes queue time) |
 
 ---
 
@@ -54,7 +53,6 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
 | **Frozen behavior checks** | **101 / 101 pass** | `2,193` test cases (`68` designed test files + `13` scenario files with `373` cases under `tests/nanolize_contracts/`, plus migrated/retained upstream tests) |
 | **Installation checks** | **4 / 4 pass** | Package builds, installs, and imports `requests` cleanly |
 | **Performance criteria** | Not measured | `performance=off` for the 2026-12-02 benchmark batch |
-| **Run cost & wall time** | `$121.69` · `1h 16min` | End-to-end *nanolize* rewrite run (queueing not counted) |
 
 ---
 
